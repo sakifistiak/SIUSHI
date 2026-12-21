@@ -293,6 +293,7 @@ function parseQuickFinance(text) {
 }
 
 module.exports = {
+    getTransactions,
     addTransaction,
     updateLastTransaction,
     deleteLastTransaction,

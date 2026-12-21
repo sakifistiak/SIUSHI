@@ -1,7 +1,10 @@
 const express = require('express');
 const cookieParser = require('cookie-parser');
+const helmet = require('helmet');
+const { rateLimit } = require('express-rate-limit');
 const path = require('path');
 const usersService = require('./services/users');
+const sessionsService = require('./services/sessions');
 const finance = require('./services/finance');
 const dues = require('./services/dues');
 const clients = require('./services/clients');
@@ -10,30 +13,99 @@ const sheetsService = require('./services/sheets');
 const db = require('./services/db');
 const { getWhatsAppStatus, requestNewPairingCode, getSessionBase64, restoreSessionFromBase64 } = require('./whatsapp');
 
-const app = express();
+const SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET || SESSION_SECRET.trim().length < 16) {
+    console.error('[Security Error] SESSION_SECRET environment variable is missing or too short (minimum 16 characters). Server cannot start.');
+    throw new Error('SESSION_SECRET environment variable is required');
+}
 
+const app = express();
+app.set('trust proxy', 1);
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
-app.use(cookieParser('siusho_cookie_secret_2026'));
+app.use(cookieParser(SESSION_SECRET));
+
+const USER_COOKIE_NAME = 'siusho_user';
+const ADMIN_COOKIE_NAME = 'siusho_admin';
+const USER_SESSION_MAX_AGE = 30 * 24 * 3600 * 1000;
+const ADMIN_SESSION_MAX_AGE = 7 * 24 * 3600 * 1000;
+
+function getCookieOptions(maxAge) {
+    return {
+        signed: true,
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        maxAge
+    };
+}
+
+function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: 'অনেকবার চেষ্টা করা হয়েছে। দয়া করে ১৫ মিনিট পর আবার চেষ্টা করুন।'
+});
 
 // Auth Middlewares
 function requireAdmin(req, res, next) {
-    if (req.cookies.siusho_admin === 'authenticated') {
+    const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
+    const session = sessionsService.getSession(token, 'admin');
+    if (session) {
+        req.adminSession = session;
         return next();
     }
     return res.redirect('/admin/login');
 }
 
 function requireUser(req, res, next) {
-    const userId = req.cookies.siusho_user;
-    if (userId) {
-        const user = usersService.getUserById(userId);
+    const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
+    const session = sessionsService.getSession(token, 'user');
+    if (session) {
+        const user = usersService.getUserById(session.userId);
         if (user && user.status !== 'suspended') {
             req.user = user;
+            req.userSession = session;
             return next();
         }
+        sessionsService.deleteSession(token);
     }
     return res.redirect('/?tab=login');
+}
+
+function requireCsrf(sessionProp) {
+    return (req, res, next) => {
+        const session = req[sessionProp];
+        const candidate = (req.body && req.body._csrf) || req.headers['x-csrf-token'];
+        if (sessionsService.verifyCsrfToken(session, candidate)) {
+            return next();
+        }
+        return res.status(403).send('নিরাপত্তা যাচাই ব্যর্থ হয়েছে (Invalid CSRF token)। দয়া করে পেজটি রিলোড করে আবার চেষ্টা করুন।');
+    };
+}
+
+function sendTransactionsCsv(res, transactions) {
+    const allUsers = usersService.getAllUsers();
+    const usersMap = {};
+    for (const u of allUsers) {
+        usersMap[u.id] = u;
+    }
+    const csvContent = sheetsService.generateCSV(transactions, usersMap);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="siusho_ledger_export.csv"');
+    return res.send(csvContent);
 }
 
 // Common Developer-Grade CSS Stylesheet (Strictly Zero Emojis)
@@ -258,14 +330,15 @@ const ICONS = {
 
 // Landing page with Login / Register tabs
 app.get('/', (req, res) => {
-    const userId = req.cookies.siusho_user;
-    if (userId && usersService.getUserById(userId)) {
+    const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
+    const session = sessionsService.getSession(token, 'user');
+    if (session && usersService.getUserById(session.userId)) {
         return res.redirect('/dashboard');
     }
 
     const tab = req.query.tab || 'register';
-    const error = req.query.error || '';
-    const success = req.query.success || '';
+    const error = req.query.error ? escapeHtml(req.query.error) : '';
+    const success = req.query.success ? escapeHtml(req.query.success) : '';
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -450,7 +523,7 @@ app.get('/', (req, res) => {
                     </div>
                     <div class="form-group">
                         <label class="form-label">Password</label>
-                        <input type="password" name="password" class="form-input" placeholder="Minimum 6 characters" required>
+                        <input type="password" name="password" class="form-input" placeholder="কমপক্ষে ৮ অক্ষর" minlength="8" required>
                     </div>
                     <button type="submit" class="btn btn-primary" style="width: 100%; padding: 11px; margin-top: 6px;">
                         Register Account
@@ -479,10 +552,13 @@ app.get('/', (req, res) => {
 });
 
 // Process Web User Registration
-app.post('/register', (req, res) => {
+app.post('/register', authLimiter, (req, res) => {
     const { name, email, phone, password } = req.body;
     if (!name || !phone || !password) {
-        return res.redirect('/?tab=register&error=' + encodeURIComponent('Full name, phone number, and password are required.'));
+        return res.redirect('/?tab=register&error=' + encodeURIComponent('নাম, মোবাইল নম্বর এবং পাসওয়ার্ড দেওয়া আবশ্যক।'));
+    }
+    if (String(password).length < usersService.MIN_PASSWORD_LENGTH) {
+        return res.redirect('/?tab=register&error=' + encodeURIComponent(`পাসওয়ার্ড কমপক্ষে ${usersService.MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।`));
     }
 
     const result = usersService.registerWebUser({ name, email, phone, password });
@@ -490,15 +566,22 @@ app.post('/register', (req, res) => {
         return res.redirect('/?tab=register&error=' + encodeURIComponent(result.error));
     }
 
-    res.cookie('siusho_user', result.user.id, { maxAge: 30 * 24 * 3600 * 1000, httpOnly: true });
+    const session = sessionsService.createSession({
+        userId: result.user.id,
+        type: 'user',
+        ip: req.ip,
+        userAgent: req.get('user-agent') || '',
+        maxAgeMs: USER_SESSION_MAX_AGE
+    });
+    res.cookie(USER_COOKIE_NAME, session.token, getCookieOptions(USER_SESSION_MAX_AGE));
     return res.redirect('/dashboard');
 });
 
 // Process Web User Login
-app.post('/login', (req, res) => {
+app.post('/login', authLimiter, (req, res) => {
     const { login, password } = req.body;
     if (!login || !password) {
-        return res.redirect('/?tab=login&error=' + encodeURIComponent('Login identifier and password are required.'));
+        return res.redirect('/?tab=login&error=' + encodeURIComponent('মোবাইল নম্বর/ইমেইল এবং পাসওয়ার্ড দিন।'));
     }
 
     const result = usersService.authenticateUser(login, password);
@@ -506,19 +589,29 @@ app.post('/login', (req, res) => {
         return res.redirect('/?tab=login&error=' + encodeURIComponent(result.error));
     }
 
-    res.cookie('siusho_user', result.user.id, { maxAge: 30 * 24 * 3600 * 1000, httpOnly: true });
+    const session = sessionsService.createSession({
+        userId: result.user.id,
+        type: 'user',
+        ip: req.ip,
+        userAgent: req.get('user-agent') || '',
+        maxAgeMs: USER_SESSION_MAX_AGE
+    });
+    res.cookie(USER_COOKIE_NAME, session.token, getCookieOptions(USER_SESSION_MAX_AGE));
     return res.redirect('/dashboard');
 });
 
 // User Logout
 app.get('/logout', (req, res) => {
-    res.clearCookie('siusho_user');
+    const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
+    if (token) sessionsService.deleteSession(token);
+    res.clearCookie(USER_COOKIE_NAME, { signed: true, httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
     res.redirect('/');
 });
 
 // ---------------- 2. USER DASHBOARD (PROTECTED) ----------------
 app.get('/dashboard', requireUser, (req, res) => {
     const user = req.user;
+    const csrfToken = escapeHtml(req.userSession.csrfToken);
     const dailySummary = finance.getDailySummary(user.id);
     const monthlySummary = finance.getMonthlySummary(user.id);
     const duesList = dues.getActiveDues(user.id);
@@ -632,15 +725,15 @@ app.get('/dashboard', requireUser, (req, res) => {
             <span class="badge badge-neutral" style="font-size: 10px;">WORKSPACE</span>
         </div>
         <div style="display: flex; align-items: center; gap: 14px;">
-            <a href="/api/export/transactions.csv" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
+            <a href="/dashboard/export.csv" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
                 ${ICONS.download}
                 Export CSV / Excel
             </a>
             <span class="badge ${user.plan === 'business' ? 'badge-blue' : user.plan === 'pro' ? 'badge-blue' : 'badge-neutral'}">
-                Plan: ${user.plan}
+                Plan: ${escapeHtml(user.plan)}
             </span>
             <span style="font-size: 13px; color: var(--text-muted);">
-                User: <b style="color: var(--text);">${user.name}</b>
+                User: <b style="color: var(--text);">${escapeHtml(user.name)}</b>
             </span>
             <a href="/logout" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
                 ${ICONS.logout}
@@ -706,7 +799,7 @@ app.get('/dashboard', requireUser, (req, res) => {
                 <div style="font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;">
                     ${ICONS.sheet} Google Sheets Real-Time Synchronization
                 </div>
-                <a href="/api/export/transactions.csv" class="btn btn-secondary" style="font-size: 12px;">
+                <a href="/dashboard/export.csv" class="btn btn-secondary" style="font-size: 12px;">
                     ${ICONS.download}
                     Download Excel / CSV
                 </a>
@@ -716,10 +809,11 @@ app.get('/dashboard', requireUser, (req, res) => {
             </p>
 
             <form action="/dashboard/settings" method="POST" style="margin-bottom: 16px;">
+                <input type="hidden" name="_csrf" value="${csrfToken}">
                 <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
                     <div style="flex: 1; min-width: 280px;">
                         <label class="form-label">Google Apps Script Webhook URL</label>
-                        <input type="url" name="googleSheetsWebhookUrl" class="form-input" value="${user.googleSheetsWebhookUrl || ''}" placeholder="https://script.google.com/macros/s/.../exec">
+                        <input type="url" name="googleSheetsWebhookUrl" class="form-input" value="${escapeHtml(user.googleSheetsWebhookUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec">
                     </div>
                     <button type="submit" class="btn btn-primary" style="padding: 10px 18px;">
                         Save Webhook URL
@@ -763,8 +857,8 @@ app.get('/dashboard', requireUser, (req, res) => {
                                         ${d.type === 'receivable' ? 'Receivable' : 'Payable'}
                                     </span>
                                 </td>
-                                <td><b>${d.personName}</b></td>
-                                <td style="color: var(--text-muted);">${d.note || 'None'}</td>
+                                <td><b>${escapeHtml(d.personName)}</b></td>
+                                <td style="color: var(--text-muted);">${escapeHtml(d.note || 'None')}</td>
                                 <td style="text-align: right; font-weight: 600;">${d.amount.toLocaleString()}</td>
                             </tr>
                         `).join('')}
@@ -798,9 +892,9 @@ app.get('/dashboard', requireUser, (req, res) => {
                     <tbody>
                         ${pendingProjects.map(p => `
                             <tr>
-                                <td><b>${p.clientName}</b></td>
-                                <td>${p.projectTask}</td>
-                                <td style="color: var(--text-muted); font-size: 12px;">${p.deadlineReadable}</td>
+                                <td><b>${escapeHtml(p.clientName)}</b></td>
+                                <td>${escapeHtml(p.projectTask)}</td>
+                                <td style="color: var(--text-muted); font-size: 12px;">${escapeHtml(p.deadlineReadable)}</td>
                                 <td style="text-align: right; font-weight: 600; color: #93c5fd;">
                                     ${p.fee ? p.fee.toLocaleString() : 'Pending'}
                                 </td>
@@ -836,8 +930,8 @@ app.get('/dashboard', requireUser, (req, res) => {
                     <tbody>
                         ${userReminders.map(r => `
                             <tr>
-                                <td><b>${r.taskText}</b></td>
-                                <td style="color: var(--text-muted); font-size: 12px;">${r.humanReadableTime}</td>
+                                <td><b>${escapeHtml(r.taskText)}</b></td>
+                                <td style="color: var(--text-muted); font-size: 12px;">${escapeHtml(r.humanReadableTime)}</td>
                                 <td>
                                     <span class="badge badge-green" style="font-size: 10px;">
                                         <span class="status-dot status-dot-green"></span> Scheduled
@@ -845,7 +939,8 @@ app.get('/dashboard', requireUser, (req, res) => {
                                 </td>
                                 <td style="text-align: right;">
                                     <form action="/dashboard/cancel-reminder" method="POST" style="display: inline;">
-                                        <input type="hidden" name="reminderId" value="${r.id}">
+                                        <input type="hidden" name="_csrf" value="${csrfToken}">
+                                        <input type="hidden" name="reminderId" value="${escapeHtml(r.id)}">
                                         <button type="submit" class="btn btn-danger-ghost" style="padding: 3px 8px; font-size: 11px;">
                                             Cancel
                                         </button>
@@ -871,7 +966,7 @@ app.get('/dashboard', requireUser, (req, res) => {
 });
 
 // User cancel reminder endpoint
-app.post('/dashboard/cancel-reminder', requireUser, (req, res) => {
+app.post('/dashboard/cancel-reminder', requireUser, requireCsrf('userSession'), (req, res) => {
     const { reminderId } = req.body;
     if (reminderId) {
         storage.cancelReminder(reminderId, req.user.id);
@@ -880,49 +975,53 @@ app.post('/dashboard/cancel-reminder', requireUser, (req, res) => {
 });
 
 // User personal settings update (e.g. Google Sheets webhook)
-app.post('/dashboard/settings', requireUser, (req, res) => {
+app.post('/dashboard/settings', requireUser, requireCsrf('userSession'), (req, res) => {
     const { googleSheetsWebhookUrl } = req.body;
     usersService.updateUserPlan(req.user.id, { googleSheetsWebhookUrl });
     res.redirect('/dashboard?saved=1');
 });
 
-// Export CSV / Excel for User or Admin
+// Dedicated CSV Export for User
+app.get('/dashboard/export.csv', requireUser, (req, res) => {
+    const transactions = finance.getTransactions().filter(t => t.userId === req.user.id);
+    return sendTransactionsCsv(res, transactions);
+});
+
+// Dedicated CSV Export for Admin (all users)
+app.get('/admin/export.csv', requireAdmin, (req, res) => {
+    const transactions = finance.getTransactions();
+    return sendTransactionsCsv(res, transactions);
+});
+
+// Legacy CSV Export endpoint (strictly signed session tokens only)
 app.get('/api/export/transactions.csv', (req, res) => {
-    const isAdmin = req.cookies.siusho_admin === 'authenticated';
-    const userId = req.cookies.siusho_user;
-
-    if (!isAdmin && !userId) {
-        return res.status(401).send('Unauthorized. Please log in.');
+    const adminToken = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
+    const adminSession = sessionsService.getSession(adminToken, 'admin');
+    if (adminSession) {
+        return sendTransactionsCsv(res, finance.getTransactions());
     }
 
-    const allUsers = usersService.getAllUsers();
-    const usersMap = {};
-    for (const u of allUsers) {
-        usersMap[u.id] = u;
+    const userToken = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
+    const userSession = sessionsService.getSession(userToken, 'user');
+    if (userSession) {
+        const user = usersService.getUserById(userSession.userId);
+        if (user && user.status !== 'suspended') {
+            return sendTransactionsCsv(res, finance.getTransactions().filter(t => t.userId === user.id));
+        }
     }
 
-    const storageFinance = require('./services/finance');
-    let transactions = storageFinance.getTransactions();
-
-    // If not admin, restrict strictly to the authenticated user's transactions
-    if (!isAdmin) {
-        transactions = transactions.filter(t => t.userId === userId);
-    }
-
-    const csvContent = sheetsService.generateCSV(transactions, usersMap);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="siusho_ledger_export.csv"');
-    res.send(csvContent);
+    return res.status(401).send('অননুমোদিত অ্যাক্সেস। দয়া করে লগইন করুন।');
 });
 
 // ---------------- 3. ADMIN PORTAL (SECURED WITH PASSWORD) ----------------
 
 // Admin Login Page
 app.get('/admin/login', (req, res) => {
-    if (req.cookies.siusho_admin === 'authenticated') {
+    const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
+    if (sessionsService.getSession(token, 'admin')) {
         return res.redirect('/admin');
     }
-    const error = req.query.error || '';
+    const error = req.query.error ? escapeHtml(req.query.error) : '';
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -986,18 +1085,27 @@ app.get('/admin/login', (req, res) => {
 });
 
 // Admin Login Action
-app.post('/admin/login', (req, res) => {
+app.post('/admin/login', authLimiter, (req, res) => {
     const { username, password } = req.body;
     if (usersService.authenticateAdmin(username, password)) {
-        res.cookie('siusho_admin', 'authenticated', { maxAge: 7 * 24 * 3600 * 1000, httpOnly: true });
+        const session = sessionsService.createSession({
+            userId: 'admin',
+            type: 'admin',
+            ip: req.ip,
+            userAgent: req.get('user-agent') || '',
+            maxAgeMs: ADMIN_SESSION_MAX_AGE
+        });
+        res.cookie(ADMIN_COOKIE_NAME, session.token, getCookieOptions(ADMIN_SESSION_MAX_AGE));
         return res.redirect('/admin');
     }
-    return res.redirect('/admin/login?error=' + encodeURIComponent('Invalid administrative username or password.'));
+    return res.redirect('/admin/login?error=' + encodeURIComponent('ভুল অ্যাডমিন ইউজারনেম অথবা পাসওয়ার্ড।'));
 });
 
 // Admin Logout
 app.get('/admin/logout', (req, res) => {
-    res.clearCookie('siusho_admin');
+    const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
+    if (token) sessionsService.deleteSession(token);
+    res.clearCookie(ADMIN_COOKIE_NAME, { signed: true, httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
     res.redirect('/admin/login');
 });
 
@@ -1009,14 +1117,14 @@ app.get('/admin/request-code', requireAdmin, async (req, res) => {
 });
 
 // Update user plan or status from Admin Panel
-app.post('/admin/user-update', requireAdmin, (req, res) => {
+app.post('/admin/user-update', requireAdmin, requireCsrf('adminSession'), (req, res) => {
     const { userId, plan, status } = req.body;
     usersService.updateUserPlan(userId, { plan, status });
     res.redirect('/admin');
 });
 
 // Restore WhatsApp session from Base64 Token
-app.post('/admin/restore-session', requireAdmin, (req, res) => {
+app.post('/admin/restore-session', requireAdmin, requireCsrf('adminSession'), (req, res) => {
     const { sessionToken } = req.body;
     if (sessionToken && sessionToken.trim()) {
         const success = restoreSessionFromBase64(sessionToken.trim());
@@ -1028,7 +1136,7 @@ app.post('/admin/restore-session', requireAdmin, (req, res) => {
 });
 
 // Sync all transactions to Google Sheet from Admin
-app.post('/admin/sync-sheets', requireAdmin, async (req, res) => {
+app.post('/admin/sync-sheets', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const settings = usersService.getSettings();
     const webhookUrl = settings.googleSheetsWebhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL;
     if (!webhookUrl) {
@@ -1047,15 +1155,27 @@ app.post('/admin/sync-sheets', requireAdmin, async (req, res) => {
 });
 
 // Update pricing settings & Google Sheets Webhook from Admin Panel
-app.post('/admin/settings-update', requireAdmin, (req, res) => {
+app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), (req, res) => {
     const { proPrice, businessPrice, adminPassword, googleSheetsWebhookUrl } = req.body;
     const settings = usersService.getSettings();
     if (proPrice) settings.pricing.pro.price = parseInt(proPrice, 10);
     if (businessPrice) settings.pricing.business.price = parseInt(businessPrice, 10);
     if (googleSheetsWebhookUrl !== undefined) settings.googleSheetsWebhookUrl = googleSheetsWebhookUrl.trim();
 
-    if (adminPassword && adminPassword.trim().length >= 6) {
+    if (adminPassword && adminPassword.trim().length > 0) {
+        if (adminPassword.trim().length < usersService.MIN_PASSWORD_LENGTH) {
+            return res.redirect('/admin?error=' + encodeURIComponent(`অ্যাডমিন পাসওয়ার্ড কমপক্ষে ${usersService.MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।`));
+        }
         usersService.updateSettings({ ...settings, adminPassword: adminPassword.trim() });
+        sessionsService.deleteUserSessions('admin');
+        const freshSession = sessionsService.createSession({
+            userId: 'admin',
+            type: 'admin',
+            ip: req.ip,
+            userAgent: req.get('user-agent') || '',
+            maxAgeMs: ADMIN_SESSION_MAX_AGE
+        });
+        res.cookie(ADMIN_COOKIE_NAME, freshSession.token, getCookieOptions(ADMIN_SESSION_MAX_AGE));
     } else {
         usersService.updateSettings(settings);
     }
@@ -1063,7 +1183,7 @@ app.post('/admin/settings-update', requireAdmin, (req, res) => {
 });
 
 // Update MongoDB Database Settings
-app.post('/admin/database-settings', requireAdmin, async (req, res) => {
+app.post('/admin/database-settings', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const { mongoUri } = req.body;
     const settings = usersService.getSettings();
     settings.mongoUri = (mongoUri || '').trim();
@@ -1083,7 +1203,7 @@ app.get('/api/backup/download', requireAdmin, async (req, res) => {
 });
 
 // Full Database Snapshot Restore
-app.post('/admin/restore-snapshot', requireAdmin, async (req, res) => {
+app.post('/admin/restore-snapshot', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const { snapshotJson } = req.body;
     try {
         const parsed = JSON.parse(snapshotJson);
@@ -1108,7 +1228,8 @@ app.get('/admin', requireAdmin, (req, res) => {
     const allUsers = usersService.getAllUsers();
     const settings = usersService.getSettings();
     const saved = req.query.saved === '1';
-    const error = req.query.error || '';
+    const error = req.query.error ? escapeHtml(req.query.error) : '';
+    const adminCsrf = escapeHtml(req.adminSession.csrfToken);
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -1208,7 +1329,7 @@ app.get('/admin', requireAdmin, (req, res) => {
             <span class="badge badge-amber" style="font-size: 10px;">ADMIN CONSOLE</span>
         </div>
         <div style="display: flex; align-items: center; gap: 14px;">
-            <a href="/api/export/transactions.csv" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
+            <a href="/admin/export.csv" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
                 ${ICONS.download}
                 Export Master CSV
             </a>
@@ -1250,7 +1371,7 @@ app.get('/admin', requireAdmin, (req, res) => {
 
                     <div style="border-top: 1px solid var(--border-subtle); padding-top: 16px; margin-top: 16px;">
                         <div style="font-size: 12px; color: var(--text-muted);">Pairing Code (Alternative)</div>
-                        <div class="pairing-code-box">${currentPairingCode || 'Awaiting Request'}</div>
+                        <div class="pairing-code-box">${escapeHtml(currentPairingCode || 'Awaiting Request')}</div>
                         <div>
                             <a href="/admin/request-code" class="btn btn-secondary" style="font-size: 12px;">
                                 ${ICONS.refresh}
@@ -1278,7 +1399,7 @@ app.get('/admin', requireAdmin, (req, res) => {
                     
                     ${sessionBase64 ? `
                         <div style="display: flex; gap: 8px; margin-bottom: 14px;">
-                            <input type="text" class="form-input" id="sessionTokenInput" value="${sessionBase64}" readonly style="font-family: monospace; font-size: 11px;">
+                            <input type="text" class="form-input" id="sessionTokenInput" value="${escapeHtml(sessionBase64)}" readonly style="font-family: monospace; font-size: 11px;">
                             <button type="button" class="btn btn-secondary" onclick="navigator.clipboard.writeText(document.getElementById('sessionTokenInput').value); this.innerText='Copied';" style="white-space: nowrap; font-size: 12px;">
                                 ${ICONS.copy} Copy Token
                             </button>
@@ -1287,6 +1408,7 @@ app.get('/admin', requireAdmin, (req, res) => {
 
                     <!-- Manual Restore Form -->
                     <form action="/admin/restore-session" method="POST" style="margin-top: 10px;">
+                        <input type="hidden" name="_csrf" value="${adminCsrf}">
                         <div style="display: flex; gap: 8px;">
                             <input type="text" name="sessionToken" class="form-input" placeholder="Paste existing WA_SESSION_DATA token to restore..." required style="font-size: 12px;">
                             <button type="submit" class="btn btn-secondary" style="white-space: nowrap; font-size: 12px;">
@@ -1303,9 +1425,10 @@ app.get('/admin', requireAdmin, (req, res) => {
                     <span class="panel-title">System & Accounting Configuration</span>
                 </div>
                 <form action="/admin/settings-update" method="POST">
+                    <input type="hidden" name="_csrf" value="${adminCsrf}">
                     <div style="margin-bottom: 14px;">
                         <label class="form-label">Master Google Sheets Webhook URL</label>
-                        <input type="url" name="googleSheetsWebhookUrl" class="form-input" value="${settings.googleSheetsWebhookUrl || ''}" placeholder="https://script.google.com/macros/s/.../exec">
+                        <input type="url" name="googleSheetsWebhookUrl" class="form-input" value="${escapeHtml(settings.googleSheetsWebhookUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec">
                         <span style="font-size: 11px; color: var(--text-subtle);">All user transactions will mirror to this master spreadsheet in real-time.</span>
                     </div>
 
@@ -1350,10 +1473,11 @@ app.get('/admin', requireAdmin, (req, res) => {
             </p>
 
             <form action="/admin/database-settings" method="POST" style="margin-bottom: 20px;">
+                <input type="hidden" name="_csrf" value="${adminCsrf}">
                 <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
                     <div style="flex: 1; min-width: 320px;">
                         <label class="form-label">MongoDB Atlas Connection URI</label>
-                        <input type="text" name="mongoUri" class="form-input" value="${settings.mongoUri || ''}" placeholder="mongodb+srv://username:password@cluster.mongodb.net/siusho?retryWrites=true&w=majority">
+                        <input type="text" name="mongoUri" class="form-input" value="${escapeHtml(settings.mongoUri || '')}" placeholder="mongodb+srv://username:password@cluster.mongodb.net/siusho?retryWrites=true&w=majority">
                         <span style="font-size: 11px; color: var(--text-subtle);">You can also set MONGODB_URI in Render Environment Variables.</span>
                     </div>
                     <button type="submit" class="btn btn-primary" style="padding: 10px 18px;">
@@ -1397,8 +1521,8 @@ app.get('/admin', requireAdmin, (req, res) => {
                     <tbody>
                         ${allUsers.map(u => `
                             <tr>
-                                <td><b>${u.name}</b></td>
-                                <td style="color: var(--text-muted);">${u.phone || u.email || 'N/A'}</td>
+                                <td><b>${escapeHtml(u.name)}</b></td>
+                                <td style="color: var(--text-muted);">${escapeHtml(u.phone || u.email || 'N/A')}</td>
                                 <td>
                                     <div style="display: flex; gap: 6px;">
                                         ${u.whatsappJid ? '<span class="badge badge-green" style="font-size: 10px;">WhatsApp</span>' : ''}
@@ -1413,7 +1537,8 @@ app.get('/admin', requireAdmin, (req, res) => {
                                 </td>
                                 <td>
                                     <form action="/admin/user-update" method="POST" style="display: inline;">
-                                        <input type="hidden" name="userId" value="${u.id}">
+                                        <input type="hidden" name="_csrf" value="${adminCsrf}">
+                                        <input type="hidden" name="userId" value="${escapeHtml(u.id)}">
                                         <select name="plan" class="select-input" onchange="this.form.submit()">
                                             <option value="free" ${u.plan === 'free' ? 'selected' : ''}>Free Tier</option>
                                             <option value="pro" ${u.plan === 'pro' ? 'selected' : ''}>Pro Tier</option>

@@ -75,7 +75,29 @@ function getAuthorizedNumbers() {
     return Array.from(set);
 }
 
-function addAuthorizedNumber(rawNumber) {
+function isAdminTelegram(chatId) {
+    const adminChatId = (process.env.ADMIN_TELEGRAM_CHAT_ID || '').trim();
+    if (!adminChatId || chatId === undefined || chatId === null) return false;
+    return String(chatId).trim() === adminChatId;
+}
+
+function isAdminWhatsApp(from) {
+    const adminWa = normalizePhoneNumber(process.env.ADMIN_WHATSAPP_NUMBER || '');
+    if (!adminWa || !from) return false;
+    const fromClean = normalizePhoneNumber(String(from).split('@')[0].split(':')[0]);
+    return fromClean === adminWa;
+}
+
+function isAdminSender(platform, senderId) {
+    if (platform === 'telegram') return isAdminTelegram(senderId);
+    if (platform === 'whatsapp') return isAdminWhatsApp(senderId);
+    return false;
+}
+
+function addAuthorizedNumber(rawNumber, actor = null) {
+    if (actor && !isAdminSender(actor.platform, actor.id)) {
+        return null;
+    }
     const clean = normalizePhoneNumber(rawNumber);
     if (!clean || clean.length < 8) return null;
 
@@ -90,7 +112,10 @@ function addAuthorizedNumber(rawNumber) {
     return clean;
 }
 
-function removeAuthorizedNumber(rawNumber) {
+function removeAuthorizedNumber(rawNumber, actor = null) {
+    if (actor && !isAdminSender(actor.platform, actor.id)) {
+        return false;
+    }
     const clean = normalizePhoneNumber(rawNumber);
     if (!clean) return false;
 
@@ -224,6 +249,9 @@ module.exports = {
     removeAuthorizedNumber,
     isWhatsAppAuthorized,
     formatAuthorizedNumbersList,
+    isAdminTelegram,
+    isAdminWhatsApp,
+    isAdminSender,
     normalizePhoneNumber,
     addReminder,
     getPendingReminders,

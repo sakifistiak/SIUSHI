@@ -1,13 +1,43 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 
 const DB_PATH = path.join(__dirname, '..', 'data', 'users.json');
 const SETTINGS_PATH = path.join(__dirname, '..', 'data', 'settings.json');
+const BCRYPT_ROUNDS = 10;
+const MIN_PASSWORD_LENGTH = 8;
+
+function legacySha256Hash(password) {
+    if (!password) return '';
+    return crypto.createHash('sha256').update(password + '_siusho_salt_2026').digest('hex');
+}
+
+function safeEqualStrings(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const ha = crypto.createHash('sha256').update(a).digest();
+    const hb = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(ha, hb);
+}
 
 function hashPassword(password) {
     if (!password) return '';
-    return crypto.createHash('sha256').update(password + '_siusho_salt_2026').digest('hex');
+    return bcrypt.hashSync(password, BCRYPT_ROUNDS);
+}
+
+function verifyPasswordWithMigration(password, storedHash) {
+    if (!password || !storedHash) {
+        return { match: false, needsRehash: false };
+    }
+    if (storedHash.startsWith('$2')) {
+        return { match: bcrypt.compareSync(password, storedHash), needsRehash: false };
+    }
+    // Backward-compatible legacy sha256 verification
+    const legacy = legacySha256Hash(password);
+    if (safeEqualStrings(legacy, storedHash)) {
+        return { match: true, needsRehash: true };
+    }
+    return { match: false, needsRehash: false };
 }
 
 function initDB() {
@@ -21,7 +51,7 @@ function initDB() {
     if (!fs.existsSync(SETTINGS_PATH)) {
         const defaultSettings = {
             adminUsername: process.env.ADMIN_USERNAME || 'admin',
-            adminPasswordHash: hashPassword(process.env.ADMIN_PASSWORD || 'admin123'),
+            adminPasswordHash: process.env.ADMIN_PASSWORD ? hashPassword(process.env.ADMIN_PASSWORD) : '',
             registrationOpen: true,
             pricing: {
                 free: { name: 'Free Trial', price: 0, period: '30 দিন', active: true },
@@ -39,8 +69,8 @@ function getSettings() {
         return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8'));
     } catch (e) {
         return {
-            adminUsername: 'admin',
-            adminPasswordHash: hashPassword('admin123'),
+            adminUsername: process.env.ADMIN_USERNAME || 'admin',
+            adminPasswordHash: '',
             registrationOpen: true,
             pricing: {}
         };
@@ -53,6 +83,7 @@ function updateSettings(updates) {
     const updated = { ...current, ...updates };
     if (updates.adminPassword) {
         updated.adminPasswordHash = hashPassword(updates.adminPassword);
+        delete updated.adminPassword;
     }
     fs.writeFileSync(SETTINGS_PATH, JSON.stringify(updated, null, 2));
     try {
@@ -62,16 +93,37 @@ function updateSettings(updates) {
     return updated;
 }
 
+if (!process.env.ADMIN_PASSWORD) {
+    console.warn('⚠️ [Security Warning] ADMIN_PASSWORD env is not set. Admin login will be disabled unless a password hash is already configured.');
+}
+
 function authenticateAdmin(username, password) {
+    if (!username || !password) return false;
     const settings = getSettings();
     const envUser = process.env.ADMIN_USERNAME || settings.adminUsername || 'admin';
     const envPass = process.env.ADMIN_PASSWORD;
 
-    if (username === envUser) {
-        if (envPass && password === envPass) return true;
-        if (hashPassword(password) === settings.adminPasswordHash) return true;
-        if (password === 'admin123') return true;
+    if (!envPass && !settings.adminPasswordHash) {
+        console.warn('⚠️ [Security] Admin login attempted, but ADMIN_PASSWORD is not configured.');
+        return false;
     }
+
+    if (!safeEqualStrings(username, envUser)) {
+        return false;
+    }
+
+    if (envPass) {
+        return safeEqualStrings(password, envPass);
+    }
+
+    if (settings.adminPasswordHash) {
+        const { match, needsRehash } = verifyPasswordWithMigration(password, settings.adminPasswordHash);
+        if (match && needsRehash) {
+            updateSettings({ adminPasswordHash: hashPassword(password) });
+        }
+        return match;
+    }
+
     return false;
 }
 
@@ -79,6 +131,9 @@ function loadUsersData() {
     initDB();
     try {
         const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
+        if (Array.isArray(data)) {
+            return { users: data, linkCodes: {} };
+        }
         if (!data.users) data.users = [];
         if (!data.linkCodes) data.linkCodes = {};
         return data;
@@ -105,6 +160,10 @@ function normalizePhone(input) {
 }
 
 function registerWebUser({ name, email, phone, password }) {
+    if (!password || String(password).length < MIN_PASSWORD_LENGTH) {
+        return { success: false, error: `পাসওয়ার্ড কমপক্ষে ${MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।` };
+    }
+
     const data = loadUsersData();
     const cleanEmail = (email || '').toLowerCase().trim();
     const cleanPhone = normalizePhone(phone);
@@ -139,23 +198,57 @@ function registerWebUser({ name, email, phone, password }) {
 }
 
 function authenticateUser(login, password) {
+    if (!login || !password) {
+        return { success: false, error: 'ভুল ইমেইল/নম্বর অথবা পাসওয়ার্ড।' };
+    }
+
     const data = loadUsersData();
     const cleanLogin = (login || '').toLowerCase().trim();
     const cleanPhone = normalizePhone(login);
-    const passHash = hashPassword(password);
 
-    const user = data.users.find(u => 
-        (u.email && u.email.toLowerCase() === cleanLogin && u.passwordHash === passHash) ||
-        (u.phone && (u.phone === cleanPhone || u.phone === cleanLogin) && u.passwordHash === passHash)
+    const user = data.users.find(u =>
+        (u.email && u.email.toLowerCase() === cleanLogin) ||
+        (u.phone && (u.phone === cleanPhone || u.phone === cleanLogin))
     );
 
     if (!user) {
         return { success: false, error: 'ভুল ইমেইল/নম্বর অথবা পাসওয়ার্ড।' };
     }
+
+    const { match, needsRehash } = verifyPasswordWithMigration(password, user.passwordHash);
+    if (!match) {
+        return { success: false, error: 'ভুল ইমেইল/নম্বর অথবা পাসওয়ার্ড।' };
+    }
+
     if (user.status === 'suspended') {
         return { success: false, error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।' };
     }
 
+    // Transparently upgrade legacy sha256 hash to bcrypt on successful login
+    if (needsRehash) {
+        user.passwordHash = hashPassword(password);
+        saveUsersData(data);
+        console.log(`🔐 [Security] Migrated password hash to bcrypt for user: ${user.id}`);
+    }
+
+    return { success: true, user };
+}
+
+function changeUserPassword(userId, newPassword) {
+    if (!newPassword || String(newPassword).length < MIN_PASSWORD_LENGTH) {
+        return { success: false, error: `পাসওয়ার্ড কমপক্ষে ${MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।` };
+    }
+    const data = loadUsersData();
+    const user = data.users.find(u => u.id === userId);
+    if (!user) {
+        return { success: false, error: 'ইউজার পাওয়া যায়নি।' };
+    }
+    user.passwordHash = hashPassword(newPassword);
+    saveUsersData(data);
+    try {
+        const sessions = require('./sessions');
+        sessions.deleteUserSessions(userId);
+    } catch (e) {}
     return { success: true, user };
 }
 
@@ -342,9 +435,11 @@ module.exports = {
     registerWebUser,
     authenticateUser,
     authenticateAdmin,
+    changeUserPassword,
     updateUserPlan,
     deleteUser,
     getSettings,
     updateSettings,
-    hashPassword
+    hashPassword,
+    MIN_PASSWORD_LENGTH
 };

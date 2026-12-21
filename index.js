@@ -834,19 +834,20 @@ schedule.scheduleJob('*/1 * * * *', async () => {
 });
 
 async function handlePairingCode(code) {
-    const allUsers = usersService.getAllUsers();
-    const primary = allUsers.find(u => u.telegramChatId);
-    if (primary && primary.telegramChatId) {
-        try {
-            await telegramBot.sendMessage(primary.telegramChatId, 
-                `🔑 *WhatsApp Pairing Code (ক্লাউড থেকে):*\n\n` +
-                `👉 \`${code}\`\n\n` +
-                `📱 আপনার ফোনের WhatsApp > Linked Devices > Link with phone number instead-এ গিয়ে কোডটি বসিয়ে দিন!`,
-                { parse_mode: 'Markdown' }
-            );
-        } catch (e) {
-            console.error('Failed to send pairing code to Telegram:', e.message);
-        }
+    const adminChatId = (process.env.ADMIN_TELEGRAM_CHAT_ID || '').trim();
+    if (!adminChatId) {
+        console.warn('⚠️ [Security] ADMIN_TELEGRAM_CHAT_ID is not set. WhatsApp pairing code will NOT be sent to any customer.');
+        return;
+    }
+    try {
+        await telegramBot.sendMessage(adminChatId,
+            `🔑 *WhatsApp Pairing Code (ক্লাউড থেকে):*\n\n` +
+            `👉 \`${code}\`\n\n` +
+            `📱 আপনার ফোনের WhatsApp > Linked Devices > Link with phone number instead-এ গিয়ে কোডটি বসিয়ে দিন!`,
+            { parse_mode: 'Markdown' }
+        );
+    } catch (e) {
+        console.error('Failed to send pairing code to Admin Telegram:', e.message);
     }
 }
 
