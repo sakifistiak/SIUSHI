@@ -11,6 +11,8 @@ let mongoClient = null;
 let mongoDb = null;
 let isConnectedToMongo = false;
 
+const COLLECTIONS = ['users', 'linkCodes', 'sessions', 'finance', 'dues', 'clients', 'urgent', 'vault', 'reminders', 'settings', 'wa_session'];
+
 // Standard Dhaka Timezone Date Helpers
 function getDhakaDateString(d = new Date()) {
     return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' });
@@ -33,177 +35,391 @@ function getLocalFilePath(collectionName) {
     return path.join(DATA_DIR, `${collectionName}.json`);
 }
 
-function readLocalCollection(collectionName, defaultVal = []) {
+function readLocalArray(collectionName) {
     const filePath = getLocalFilePath(collectionName);
-    if (!fs.existsSync(filePath)) {
-        writeLocalCollection(collectionName, defaultVal);
-        return defaultVal;
-    }
+    if (!fs.existsSync(filePath)) return [];
     try {
-        const raw = fs.readFileSync(filePath, 'utf-8');
-        return JSON.parse(raw);
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        if (Array.isArray(raw)) return raw;
+        if (collectionName === 'finance') return raw.transactions || [];
+        if (collectionName === 'dues') return raw.dues || [];
+        if (collectionName === 'clients') return raw.projects || [];
+        if (collectionName === 'urgent') return raw.tasks || [];
+        if (collectionName === 'vault') return raw.files || [];
+        if (collectionName === 'users') return raw.users || [];
+        if (collectionName === 'reminders') return raw.reminders || [];
+        if (collectionName === 'sessions') return Array.isArray(raw) ? raw : [];
+        if (collectionName === 'linkCodes') return Array.isArray(raw) ? raw : [];
+        if (collectionName === 'settings') return raw ? [{ _id: 'config', ...raw }] : [];
+        if (collectionName === 'wa_session') return raw ? [{ _id: 'config', ...raw }] : [];
+        return [];
     } catch (e) {
-        return defaultVal;
+        return [];
     }
 }
 
-function writeLocalCollection(collectionName, data) {
+function writeLocalArray(collectionName, items) {
     const filePath = getLocalFilePath(collectionName);
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+
+    if (collectionName === 'settings' || collectionName === 'wa_session') {
+        const doc = { ...(items[0] || {}) };
+        delete doc._id;
+        fs.writeFileSync(filePath, JSON.stringify(doc, null, 2));
+        return;
+    }
+    if (collectionName === 'reminders') {
+        let existing = {};
+        if (fs.existsSync(filePath)) {
+            try { existing = JSON.parse(fs.readFileSync(filePath, 'utf-8')); } catch (_) {}
+        }
+        const payload = {
+            users: existing.users || { telegramChatId: null, whatsappChatId: null, authorizedWhatsApp: [] },
+            reminders: items
+        };
+        fs.writeFileSync(filePath, JSON.stringify(payload, null, 2));
+        return;
+    }
+    fs.writeFileSync(filePath, JSON.stringify(items, null, 2));
+}
+
+// Simple MongoDB-style filter matcher for local dev/test fallback
+function toComparable(val) {
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(val)) {
+        const t = Date.parse(val);
+        if (!Number.isNaN(t)) return t;
+    }
+    return val;
+}
+
+function matchesFilter(doc, filter = {}) {
+    if (!filter || Object.keys(filter).length === 0) return true;
+    for (const [key, cond] of Object.entries(filter)) {
+        if (key === '$or') {
+            if (!Array.isArray(cond) || !cond.some(sub => matchesFilter(doc, sub))) return false;
+            continue;
+        }
+        if (key === '$and') {
+            if (!Array.isArray(cond) || !cond.every(sub => matchesFilter(doc, sub))) return false;
+            continue;
+        }
+        const val = doc[key];
+        if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof RegExp)) {
+            if ('$exists' in cond) {
+                const exists = val !== undefined && val !== null;
+                if (exists !== Boolean(cond.$exists)) return false;
+            }
+            if ('$in' in cond) {
+                if (!cond.$in.includes(val)) return false;
+            }
+            if ('$ne' in cond) {
+                if (val === cond.$ne) return false;
+            }
+            if ('$lte' in cond) {
+                if (val === undefined || val === null) return false;
+                if (toComparable(val) > toComparable(cond.$lte)) return false;
+            }
+            if ('$lt' in cond) {
+                if (val === undefined || val === null) return false;
+                if (toComparable(val) >= toComparable(cond.$lt)) return false;
+            }
+            if ('$gte' in cond) {
+                if (val === undefined || val === null) return false;
+                if (toComparable(val) < toComparable(cond.$gte)) return false;
+            }
+            if ('$gt' in cond) {
+                if (val === undefined || val === null) return false;
+                if (toComparable(val) <= toComparable(cond.$gt)) return false;
+            }
+            if ('$regex' in cond) {
+                const flags = cond.$options || '';
+                const re = new RegExp(cond.$regex, flags);
+                if (!re.test(String(val || ''))) return false;
+            }
+        } else if (cond instanceof RegExp) {
+            if (!cond.test(String(val || ''))) return false;
+        } else if (cond === null) {
+            if (val !== null && val !== undefined) return false;
+        } else {
+            if (val !== cond) return false;
+        }
+    }
+    return true;
+}
+
+function applySort(items, sort = {}) {
+    const entries = Object.entries(sort || {});
+    if (entries.length === 0) return items;
+    return items.slice().sort((a, b) => {
+        for (const [field, dir] of entries) {
+            const av = toComparable(a[field]);
+            const bv = toComparable(b[field]);
+            if (av === bv) continue;
+            if (av === undefined || av === null) return dir >= 0 ? -1 : 1;
+            if (bv === undefined || bv === null) return dir >= 0 ? 1 : -1;
+            return (av > bv ? 1 : -1) * (dir >= 0 ? 1 : -1);
+        }
+        return 0;
+    });
+}
+
+function applyUpdate(doc, update = {}) {
+    const next = { ...doc };
+    if (update.$set) {
+        Object.assign(next, update.$set);
+    }
+    if (update.$inc) {
+        for (const [k, v] of Object.entries(update.$inc)) {
+            next[k] = (Number(next[k]) || 0) + Number(v);
+        }
+    }
+    if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) {
+            delete next[k];
+        }
+    }
+    return next;
+}
+
+function stripId(doc) {
+    if (!doc) return null;
+    const copy = { ...doc };
+    if (copy._id !== undefined && copy._id !== 'config') {
+        delete copy._id;
+    }
+    return copy;
 }
 
 /**
- * Initializes Database Connection (MongoDB Atlas or Local Persistent JSON)
+ * Create all required MongoDB indexes at startup
+ */
+async function ensureIndexes() {
+    if (!isConnectedToMongo || !mongoDb) return;
+    try {
+        await Promise.all([
+            // users
+            mongoDb.collection('users').createIndex({ email: 1 }, { unique: true, sparse: true }),
+            mongoDb.collection('users').createIndex({ phone: 1 }, { unique: true, sparse: true }),
+            mongoDb.collection('users').createIndex({ telegramChatId: 1 }, { sparse: true }),
+            mongoDb.collection('users').createIndex({ whatsappJid: 1 }, { sparse: true }),
+            // finance
+            mongoDb.collection('finance').createIndex({ userId: 1, date: 1 }),
+            mongoDb.collection('finance').createIndex({ userId: 1, createdAt: -1 }),
+            // dues, clients, urgent, vault
+            mongoDb.collection('dues').createIndex({ userId: 1, status: 1 }),
+            mongoDb.collection('clients').createIndex({ userId: 1, status: 1 }),
+            mongoDb.collection('urgent').createIndex({ userId: 1, status: 1 }),
+            mongoDb.collection('vault').createIndex({ userId: 1, status: 1 }),
+            // reminders
+            mongoDb.collection('reminders').createIndex({ userId: 1, completed: 1 }),
+            mongoDb.collection('reminders').createIndex({ completed: 1, targetDate: 1 }),
+            // sessions
+            mongoDb.collection('sessions').createIndex({ token: 1 }, { unique: true }),
+            mongoDb.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+            // linkCodes
+            mongoDb.collection('linkCodes').createIndex({ code: 1 }, { unique: true }),
+            mongoDb.collection('linkCodes').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+        ]);
+        console.log('[Database] All MongoDB indexes ensured successfully.');
+    } catch (err) {
+        console.warn('[Database] Index creation warning:', err.message);
+    }
+}
+
+/**
+ * Initializes Database Connection (MongoDB as single source of truth; local JSON dev fallback only)
  */
 async function initDatabase() {
     let uri = process.env.MONGODB_URI;
 
-    // Check if URI is saved in local settings
     if (!uri) {
         try {
-            const settings = readLocalCollection('settings', {});
-            if (settings.mongoUri) uri = settings.mongoUri;
-        } catch (e) {}
-    }
-
-    if (uri && !isConnectedToMongo) {
-        try {
-            console.log('[Database] Connecting to MongoDB Atlas...');
-            mongoClient = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
-            await mongoClient.connect();
-            mongoDb = mongoClient.db();
-            isConnectedToMongo = true;
-            console.log(`[Database] Connected successfully to MongoDB: "${mongoDb.databaseName}"!`);
-
-            // Auto-migrate local data to MongoDB if MongoDB collection is empty
-            await autoMigrateLocalData();
-        } catch (err) {
-            console.warn('[Database] MongoDB connection failed, falling back to local storage:', err.message);
-            isConnectedToMongo = false;
-        }
-    }
-}
-
-async function autoMigrateLocalData() {
-    if (!isConnectedToMongo || !mongoDb) return;
-    const collections = ['users', 'finance', 'dues', 'clients', 'urgent', 'settings', 'reminders'];
-
-    for (const colName of collections) {
-        try {
-            const count = await mongoDb.collection(colName).countDocuments();
-            if (count === 0) {
-                const localData = readLocalCollection(colName, null);
-                if (localData) {
-                    if (Array.isArray(localData) && localData.length > 0) {
-                        await mongoDb.collection(colName).insertMany(localData);
-                        console.log(`[Database] Migrated ${localData.length} records for collection "${colName}" to MongoDB.`);
-                    } else if (localData.transactions && Array.isArray(localData.transactions) && localData.transactions.length > 0) {
-                        await mongoDb.collection(colName).insertMany(localData.transactions);
-                        console.log(`[Database] Migrated ${localData.transactions.length} finance transactions to MongoDB.`);
-                    } else if (localData.users && Array.isArray(localData.users) && localData.users.length > 0) {
-                        await mongoDb.collection(colName).insertMany(localData.users);
-                        console.log(`[Database] Migrated ${localData.users.length} users to MongoDB.`);
-                    } else if (typeof localData === 'object' && Object.keys(localData).length > 0) {
-                        await mongoDb.collection(colName).insertOne({ _id: 'config', ...localData });
-                    }
-                }
+            const settingsArr = readLocalArray('settings');
+            if (settingsArr[0] && settingsArr[0].mongoUri) {
+                uri = settingsArr[0].mongoUri;
             }
-        } catch (err) {
-            console.error(`[Database Migration Error for ${colName}]:`, err.message);
-        }
+        } catch (_) {}
     }
-}
 
-const SINGLETON_COLLECTIONS = new Set(['settings', 'wa_session']);
-
-/**
- * Universal Data Read
- */
-async function loadCollection(collectionName, defaultVal = []) {
-    if (isConnectedToMongo && mongoDb) {
-        try {
-            if (SINGLETON_COLLECTIONS.has(collectionName)) {
-                const doc = await mongoDb.collection(collectionName).findOne({ _id: 'config' });
-                if (doc) {
-                    delete doc._id;
-                    return doc;
-                }
-                return defaultVal;
-            }
-            const docs = await mongoDb.collection(collectionName).find({}).toArray();
-            return docs.map(d => {
-                delete d._id;
-                return d;
-            });
-        } catch (err) {
-            console.warn(`[MongoDB Read Error on ${collectionName}]:`, err.message);
+    if (!uri) {
+        if (process.env.NODE_ENV === 'production') {
+            console.error('[Database] MONGODB_URI is required in production. Please configure MONGODB_URI in environment variables.');
+        } else {
+            console.warn('[Database] MONGODB_URI is not set. Using local JSON fallback for development/testing.');
         }
+        return false;
     }
-    return readLocalCollection(collectionName, defaultVal);
+
+    if (isConnectedToMongo) return true;
+
+    try {
+        console.log('[Database] Connecting to MongoDB...');
+        mongoClient = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
+        await mongoClient.connect();
+        mongoDb = mongoClient.db();
+        isConnectedToMongo = true;
+        console.log(`[Database] Connected successfully to MongoDB: "${mongoDb.databaseName}"!`);
+        await ensureIndexes();
+        return true;
+    } catch (err) {
+        console.warn('[Database] MongoDB connection failed:', err.message);
+        isConnectedToMongo = false;
+        return false;
+    }
 }
 
 /**
- * Universal Data Write
+ * Repository Layer: Per-document operations (NO whole-collection rewrites)
  */
-async function saveCollection(collectionName, data) {
-    // Always persist to local file as secondary fallback
-    writeLocalCollection(collectionName, data);
-
+async function insertOne(col, doc) {
     if (isConnectedToMongo && mongoDb) {
-        try {
-            if (SINGLETON_COLLECTIONS.has(collectionName)) {
-                await mongoDb.collection(collectionName).updateOne(
-                    { _id: 'config' },
-                    { $set: data },
-                    { upsert: true }
-                );
-                return;
-            }
-
-            const items = Array.isArray(data) ? data : (data.transactions || data.users || data.dues || data.clients || data.reminders || []);
-            await mongoDb.collection(collectionName).deleteMany({});
-            if (items.length > 0) {
-                await mongoDb.collection(collectionName).insertMany(items);
-            }
-        } catch (err) {
-            console.error(`[MongoDB Write Error on ${collectionName}]:`, err.message);
-        }
+        const res = await mongoDb.collection(col).insertOne({ ...doc });
+        return { insertedId: res.insertedId, doc: { ...doc } };
     }
+    const items = readLocalArray(col);
+    items.push({ ...doc });
+    writeLocalArray(col, items);
+    return { insertedId: doc.id || doc._id || null, doc: { ...doc } };
+}
+
+async function findMany(col, filter = {}, opts = {}) {
+    if (isConnectedToMongo && mongoDb) {
+        let cursor = mongoDb.collection(col).find(filter);
+        if (opts.sort) cursor = cursor.sort(opts.sort);
+        if (opts.skip) cursor = cursor.skip(opts.skip);
+        if (opts.limit) cursor = cursor.limit(opts.limit);
+        const docs = await cursor.toArray();
+        return docs.map(stripId);
+    }
+    let items = readLocalArray(col).filter(d => matchesFilter(d, filter));
+    if (opts.sort) items = applySort(items, opts.sort);
+    if (opts.skip) items = items.slice(opts.skip);
+    if (opts.limit) items = items.slice(0, opts.limit);
+    return items.map(stripId);
+}
+
+async function findOne(col, filter = {}, opts = {}) {
+    if (isConnectedToMongo && mongoDb) {
+        const doc = await mongoDb.collection(col).findOne(filter, opts.sort ? { sort: opts.sort } : undefined);
+        return doc ? stripId(doc) : null;
+    }
+    let items = readLocalArray(col).filter(d => matchesFilter(d, filter));
+    if (opts.sort) items = applySort(items, opts.sort);
+    return items.length > 0 ? stripId(items[0]) : null;
+}
+
+async function updateOne(col, filter, update, opts = {}) {
+    if (isConnectedToMongo && mongoDb) {
+        const res = await mongoDb.collection(col).updateOne(filter, update, opts);
+        return { matchedCount: res.matchedCount, modifiedCount: res.modifiedCount, upsertedCount: res.upsertedCount };
+    }
+    const items = readLocalArray(col);
+    const idx = items.findIndex(d => matchesFilter(d, filter));
+    if (idx === -1) {
+        if (opts.upsert) {
+            const base = {};
+            for (const [k, v] of Object.entries(filter || {})) {
+                if (!k.startsWith('$') && (typeof v !== 'object' || v instanceof Date || v === null)) {
+                    base[k] = v;
+                }
+            }
+            const inserted = applyUpdate(base, update);
+            items.push(inserted);
+            writeLocalArray(col, items);
+            return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+        }
+        return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+    }
+    items[idx] = applyUpdate(items[idx], update);
+    writeLocalArray(col, items);
+    return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+}
+
+async function deleteOne(col, filter) {
+    if (isConnectedToMongo && mongoDb) {
+        const res = await mongoDb.collection(col).deleteOne(filter);
+        return { deletedCount: res.deletedCount };
+    }
+    const items = readLocalArray(col);
+    const idx = items.findIndex(d => matchesFilter(d, filter));
+    if (idx === -1) return { deletedCount: 0 };
+    items.splice(idx, 1);
+    writeLocalArray(col, items);
+    return { deletedCount: 1 };
+}
+
+async function deleteMany(col, filter) {
+    if (isConnectedToMongo && mongoDb) {
+        const res = await mongoDb.collection(col).deleteMany(filter);
+        return { deletedCount: res.deletedCount };
+    }
+    const items = readLocalArray(col);
+    const remaining = items.filter(d => !matchesFilter(d, filter));
+    const deletedCount = items.length - remaining.length;
+    if (deletedCount > 0) {
+        writeLocalArray(col, remaining);
+    }
+    return { deletedCount };
+}
+
+async function countDocuments(col, filter = {}) {
+    if (isConnectedToMongo && mongoDb) {
+        return mongoDb.collection(col).countDocuments(filter);
+    }
+    return readLocalArray(col).filter(d => matchesFilter(d, filter)).length;
 }
 
 /**
  * Full Snapshot Export for 1-Click Backup
  */
 async function exportFullSnapshot() {
-    const collections = ['users', 'finance', 'dues', 'clients', 'urgent', 'settings', 'reminders'];
+    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders'];
     const snapshot = {
         exportedAt: new Date().toISOString(),
-        version: '2.4.0',
-        databaseEngine: isConnectedToMongo ? 'MongoDB Atlas' : 'Local JSON'
+        version: '3.0.0',
+        databaseEngine: isConnectedToMongo ? 'MongoDB Atlas' : 'Local JSON (dev fallback)'
     };
 
-    for (const col of collections) {
-        snapshot[col] = await loadCollection(col, []);
+    for (const col of backupCols) {
+        if (col === 'settings') {
+            const doc = await findOne('settings', { _id: 'config' });
+            snapshot[col] = doc ? stripId({ ...doc }) : {};
+            delete snapshot[col]._id;
+        } else {
+            snapshot[col] = await findMany(col, {});
+        }
     }
     return snapshot;
 }
 
 /**
- * Full Snapshot Restore
+ * Full Snapshot Restore (only place allowed to replace whole collections)
  */
 async function restoreFullSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') {
         return { success: false, error: 'Invalid snapshot data structure.' };
     }
 
-    const collections = ['users', 'finance', 'dues', 'clients', 'urgent', 'settings', 'reminders'];
+    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders'];
     let restoredCount = 0;
 
-    for (const col of collections) {
-        if (snapshot[col] !== undefined) {
-            await saveCollection(col, snapshot[col]);
+    for (const col of backupCols) {
+        if (snapshot[col] === undefined) continue;
+        if (col === 'settings' && snapshot[col] && typeof snapshot[col] === 'object' && !Array.isArray(snapshot[col])) {
+            await updateOne('settings', { _id: 'config' }, { $set: snapshot[col] }, { upsert: true });
+            restoredCount++;
+        } else {
+            const items = Array.isArray(snapshot[col]) ? snapshot[col] : [];
+            if (isConnectedToMongo && mongoDb) {
+                await mongoDb.collection(col).deleteMany({});
+                if (items.length > 0) {
+                    await mongoDb.collection(col).insertMany(items);
+                }
+            } else {
+                writeLocalArray(col, items);
+            }
             restoredCount++;
         }
     }
@@ -215,12 +431,17 @@ async function restoreFullSnapshot(snapshot) {
 const initPromise = initDatabase().catch(err => console.warn('[Database Init]:', err.message));
 
 module.exports = {
+    COLLECTIONS,
     initDatabase,
+    ensureIndexes,
     waitForDatabase: () => initPromise,
-    loadCollection,
-    saveCollection,
-    readLocalCollection,
-    writeLocalCollection,
+    insertOne,
+    findMany,
+    findOne,
+    updateOne,
+    deleteOne,
+    deleteMany,
+    countDocuments,
     exportFullSnapshot,
     restoreFullSnapshot,
     getDhakaDateString,
@@ -229,7 +450,7 @@ module.exports = {
     isMongoConnected: () => isConnectedToMongo,
     getDatabaseInfo: () => ({
         connected: isConnectedToMongo,
-        type: isConnectedToMongo ? 'MongoDB Atlas (Persistent Cloud)' : 'Local File Storage (Ephemeral on Render)',
+        type: isConnectedToMongo ? 'MongoDB Atlas (Persistent Cloud)' : 'Local File Storage (Dev Fallback)',
         name: isConnectedToMongo ? mongoDb?.databaseName : 'Local'
     })
 };

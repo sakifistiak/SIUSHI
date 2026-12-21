@@ -1,78 +1,48 @@
-const fs = require('fs');
-const path = require('path');
+const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'dues.json');
+const COLLECTION = 'dues';
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ dues: [] }, null, 2));
-    }
+function assertUserId(userId) {
+    if (!userId) throw new Error('userId required');
 }
 
-function getDues() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        return data.dues || [];
-    } catch (e) {
-        return [];
-    }
-}
-
-function saveDues(dues) {
-    fs.writeFileSync(DB_PATH, JSON.stringify({ dues }, null, 2));
-}
-
-function addDue(userId, { type, personName, amount, note }) {
-    const list = getDues();
+async function addDue(userId, { type, personName, amount, note }) {
+    assertUserId(userId);
+    const cleanAmountStr = db.bengaliToEnglishDigits(String(amount || '0')).replace(/[^0-9.]/g, '');
     const item = {
         id: 'due_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-        userId: userId || 'default',
+        userId,
         type: type === 'payable' ? 'payable' : 'receivable',
         personName: (personName || 'ব্যক্তি').trim(),
-        amount: Math.abs(parseFloat(amount) || 0),
+        amount: Math.abs(parseFloat(cleanAmountStr) || 0),
         note: (note || '').trim(),
         status: 'pending',
         createdAt: new Date().toISOString()
     };
-    list.push(item);
-    saveDues(list);
+    await db.insertOne(COLLECTION, item);
     return item;
 }
 
-function settleDue(userId, query) {
-    const list = getDues();
+async function settleDue(userId, query) {
+    assertUserId(userId);
     const clean = (query || '').toLowerCase().trim();
-    const item = list.find(d => 
-        d.status === 'pending' && 
-        (!userId || d.userId === userId || (!d.userId && userId === 'default')) && (
-            d.id === clean || 
-            d.personName.toLowerCase().includes(clean)
-        )
-    );
+    const active = await getActiveDues(userId);
+    const item = active.find(d => d.id === clean || d.personName.toLowerCase().includes(clean));
+    if (!item) return null;
 
-    if (item) {
-        item.status = 'settled';
-        item.settledAt = new Date().toISOString();
-        saveDues(list);
-        return item;
-    }
-    return null;
+    const settledAt = new Date().toISOString();
+    await db.updateOne(COLLECTION, { id: item.id, userId }, { $set: { status: 'settled', settledAt } });
+    return { ...item, status: 'settled', settledAt };
 }
 
-function getActiveDues(userId) {
-    return getDues().filter(d => 
-        d.status === 'pending' && 
-        (!userId || d.userId === userId || (!d.userId && userId === 'default'))
-    );
+async function getActiveDues(userId) {
+    assertUserId(userId);
+    return db.findMany(COLLECTION, { userId, status: 'pending' }, { sort: { createdAt: -1 } });
 }
 
-function formatDuesList(userId) {
-    const active = getActiveDues(userId);
+async function formatDuesList(userId) {
+    assertUserId(userId);
+    const active = await getActiveDues(userId);
     if (active.length === 0) {
         return `🎉 আপনার বর্তমানে কারো কাছে কোনো দেনা বা পাওনা বাকি নেই! খাতা একদম পরিষ্কার।`;
     }

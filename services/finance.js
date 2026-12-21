@@ -1,59 +1,43 @@
-const fs = require('fs');
-const path = require('path');
 const sheetsService = require('./sheets');
 const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'finance.json');
+const COLLECTION = 'finance';
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ transactions: [] }, null, 2));
-    }
+function assertUserId(userId) {
+    if (!userId) throw new Error('userId required');
 }
 
-function getTransactions() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        if (Array.isArray(data)) return data;
-        return data.transactions || [];
-    } catch (e) {
-        return [];
-    }
+/**
+ * Admin-only: fetch all transactions across all users
+ */
+async function getAllTransactionsAdmin() {
+    return db.findMany(COLLECTION, {}, { sort: { createdAt: -1 } });
 }
 
-function saveTransactions(transactions) {
-    const list = Array.isArray(transactions) ? transactions : [];
-    fs.writeFileSync(DB_PATH, JSON.stringify({ transactions: list }, null, 2));
-    // Asynchronously save to cloud database if connected
-    db.saveCollection('finance', list).catch(e => {
-        console.warn('[DB Save Finance]:', e.message);
-    });
+/**
+ * User-scoped: fetch all transactions for a single user
+ */
+async function getUserTransactions(userId) {
+    assertUserId(userId);
+    return db.findMany(COLLECTION, { userId }, { sort: { createdAt: -1 } });
 }
 
 /**
  * Standardized High-Accuracy Transaction Adding
- * Resolves all timezone calculation mismatches and Bengali digit parsing
  */
-function addTransaction(userId, { type, amount, category, note }) {
-    const list = getTransactions();
+async function addTransaction(userId, { type, amount, category, note }) {
+    assertUserId(userId);
     const now = new Date();
 
-    // Standard Dhaka Timezone Date & Month (fixes midnight date mismatch bug)
     const dateStr = db.getDhakaDateString(now);
     const monthStr = db.getDhakaMonthString(now);
 
-    // Convert any Bengali digits to English and safely parse absolute amount
     const cleanAmountStr = db.bengaliToEnglishDigits(String(amount || '0')).replace(/[^0-9.]/g, '');
     const numAmount = Math.abs(parseFloat(cleanAmountStr) || 0);
 
     const item = {
         id: 'fin_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-        userId: userId || 'default',
+        userId,
         type: type === 'income' ? 'income' : 'expense',
         amount: numAmount,
         category: (category || (type === 'income' ? 'ইনকাম' : 'অন্যান্য খরচ')).trim(),
@@ -63,14 +47,13 @@ function addTransaction(userId, { type, amount, category, note }) {
         createdAt: now.toISOString()
     };
 
-    list.push(item);
-    saveTransactions(list);
+    await db.insertOne(COLLECTION, item);
 
     // Asynchronous non-blocking dispatch to Google Sheets webhook
     try {
         const usersService = require('./users');
-        const user = usersService.getUserById(userId);
-        const settings = usersService.getSettings();
+        const user = await usersService.getUserById(userId);
+        const settings = await usersService.getSettings();
         const webhookUrl = (user && user.googleSheetsWebhookUrl) || settings.googleSheetsWebhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL;
         if (webhookUrl) {
             sheetsService.syncTransactionToSheet(item, user, webhookUrl).catch(e => {
@@ -84,65 +67,47 @@ function addTransaction(userId, { type, amount, category, note }) {
     return item;
 }
 
-function updateLastTransaction(userId, fields) {
-    const list = getTransactions();
-    let lastIdx = -1;
-    for (let i = list.length - 1; i >= 0; i--) {
-        if (!userId || list[i].userId === userId || !list[i].userId) {
-            lastIdx = i;
-            break;
-        }
-    }
-    if (lastIdx === -1) return null;
+async function updateLastTransaction(userId, fields) {
+    assertUserId(userId);
+    const last = await db.findOne(COLLECTION, { userId }, { sort: { createdAt: -1 } });
+    if (!last) return null;
 
-    const last = list[lastIdx];
+    const updates = { updatedAt: new Date().toISOString() };
     if (fields.amount !== undefined && fields.amount !== null) {
         const cleanAmt = db.bengaliToEnglishDigits(String(fields.amount)).replace(/[^0-9.]/g, '');
         const parsed = parseFloat(cleanAmt);
-        if (parsed > 0) last.amount = parsed;
+        if (parsed > 0) updates.amount = parsed;
     }
     if (fields.category) {
-        last.category = fields.category.trim();
+        updates.category = fields.category.trim();
     }
     if (fields.note !== undefined) {
-        last.note = fields.note.trim();
+        updates.note = fields.note.trim();
     }
     if (fields.type) {
-        last.type = fields.type;
+        updates.type = fields.type;
     }
 
-    last.updatedAt = new Date().toISOString();
-    saveTransactions(list);
-    return last;
+    await db.updateOne(COLLECTION, { id: last.id, userId }, { $set: updates });
+    return { ...last, ...updates };
 }
 
-function deleteLastTransaction(userId) {
-    const list = getTransactions();
-    let lastIdx = -1;
-    for (let i = list.length - 1; i >= 0; i--) {
-        if (!userId || list[i].userId === userId || !list[i].userId) {
-            lastIdx = i;
-            break;
-        }
-    }
-    if (lastIdx === -1) return null;
+async function deleteLastTransaction(userId) {
+    assertUserId(userId);
+    const last = await db.findOne(COLLECTION, { userId }, { sort: { createdAt: -1 } });
+    if (!last) return null;
 
-    const [removed] = list.splice(lastIdx, 1);
-    saveTransactions(list);
-    return removed;
+    const res = await db.deleteOne(COLLECTION, { id: last.id, userId });
+    return res.deletedCount > 0 ? last : null;
 }
 
 /**
- * High-Accuracy Daily Summary (using official Dhaka Date String)
+ * High-Accuracy Daily Summary (strictly scoped by userId + Dhaka Date String)
  */
-function getDailySummary(userId, targetDateStr) {
-    const list = getTransactions();
+async function getDailySummary(userId, targetDateStr) {
+    assertUserId(userId);
     const date = targetDateStr || db.getDhakaDateString(new Date());
-
-    const dayItems = list.filter(t => 
-        (!userId || t.userId === userId || (!t.userId && userId === 'default')) && 
-        t.date === date
-    );
+    const dayItems = await db.findMany(COLLECTION, { userId, date }, { sort: { createdAt: 1 } });
 
     let totalIncome = 0;
     let totalExpense = 0;
@@ -170,16 +135,12 @@ function getDailySummary(userId, targetDateStr) {
 }
 
 /**
- * High-Accuracy Monthly Summary (using official Dhaka Month String)
+ * High-Accuracy Monthly Summary (strictly scoped by userId + Dhaka Month String)
  */
-function getMonthlySummary(userId, targetMonthStr) {
-    const list = getTransactions();
+async function getMonthlySummary(userId, targetMonthStr) {
+    assertUserId(userId);
     const month = targetMonthStr || db.getDhakaMonthString(new Date());
-
-    const monthItems = list.filter(t => 
-        (!userId || t.userId === userId || (!t.userId && userId === 'default')) && 
-        t.month === month
-    );
+    const monthItems = await db.findMany(COLLECTION, { userId, month }, { sort: { createdAt: 1 } });
 
     let totalIncome = 0;
     let totalExpense = 0;
@@ -205,8 +166,9 @@ function getMonthlySummary(userId, targetMonthStr) {
     };
 }
 
-function formatDailyReport(userId, targetDateStr) {
-    const summary = getDailySummary(userId, targetDateStr);
+async function formatDailyReport(userId, targetDateStr) {
+    assertUserId(userId);
+    const summary = await getDailySummary(userId, targetDateStr);
     let msg = `*আজকের আর্থিক হিসাব (${summary.date})*\n`;
     msg += `━━━━━━━━━━━━━━━━━━━━━\n`;
     msg += `*মোট আয়:* ${summary.totalIncome.toLocaleString('en-US')} ৳\n`;
@@ -228,8 +190,9 @@ function formatDailyReport(userId, targetDateStr) {
     return msg;
 }
 
-function formatMonthlyReport(userId, targetMonthStr) {
-    const summary = getMonthlySummary(userId, targetMonthStr);
+async function formatMonthlyReport(userId, targetMonthStr) {
+    assertUserId(userId);
+    const summary = await getMonthlySummary(userId, targetMonthStr);
     let msg = `*মাসিক আর্থিক সারসংক্ষেপ (${summary.month})*\n`;
     msg += `━━━━━━━━━━━━━━━━━━━━━\n`;
     msg += `*পুরো মাসের মোট আয়:* ${summary.totalIncome.toLocaleString('en-US')} ৳\n`;
@@ -255,20 +218,17 @@ function parseQuickFinance(text) {
     if (!text) return null;
     const clean = db.bengaliToEnglishDigits(text.trim());
 
-    // 1. Income expressions
     const incomeMatch = clean.match(/(?:ইনকাম|income|বেতন|salary|পেলেন|পেলাম|দিলো|dilam|pelam|লাভ)\s*(?:হলো|হল|হয়েছে)?\s*(\d+(?:\.\d+)?)\s*(?:টাকা|tk|taka)?/i) ||
                         clean.match(/(\d+(?:\.\d+)?)\s*(?:টাকা|tk|taka)?\s*(?:ইনকাম|income|বেতন|salary|পেলাম|pelam)/i);
 
     if (incomeMatch) {
         const amount = parseFloat(incomeMatch[1]);
         if (amount > 0) {
-            let note = clean.replace(incomeMatch[0], '').trim();
+            const note = clean.replace(incomeMatch[0], '').trim();
             return { type: 'income', amount, category: 'ইনকাম', note };
         }
     }
 
-    // 2. Expense: Category then Amount
-    // e.g. 'চা ২০', 'চা ২০ টাকা', 'লাঞ্চ ১৫০ টাকা খরচ', 'রিকশা ভাড়া ৩০', 'কাঁচাবাজার ৫০০', 'খাবার খরচ ২০০'
     const expMatch = clean.match(/^([a-zA-Z\u0980-\u09FF\s]{2,18}?)\s*(\d+(?:\.\d+)?)\s*(?:টাকা|tk|taka)?(?:\s*(?:খরচ|khoroch|diyechi|দিলাম|দিচি))?$/i);
     if (expMatch && !/^(সকাল|দুপুর|রাত|মিনিট|ঘণ্টা|দিন|bar|বার|কাল|আজ|পরশু)/i.test(expMatch[1])) {
         const cat = expMatch[1].trim();
@@ -278,8 +238,6 @@ function parseQuickFinance(text) {
         }
     }
 
-    // 3. Expense: Amount then Category
-    // e.g. '৫০ টাকা রিকশা ভাড়া', '150 tk lunch'
     const expMatch2 = clean.match(/^(\d+(?:\.\d+)?)\s*(?:টাকা|tk|taka)\s*(?:খরচ|khoroch)?\s*(.+)$/i);
     if (expMatch2) {
         const amount = parseFloat(expMatch2[1]);
@@ -293,7 +251,8 @@ function parseQuickFinance(text) {
 }
 
 module.exports = {
-    getTransactions,
+    getAllTransactionsAdmin,
+    getUserTransactions,
     addTransaction,
     updateLastTransaction,
     deleteLastTransaction,

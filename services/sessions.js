@@ -1,41 +1,8 @@
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
+const db = require('./db');
 
-const SESSIONS_PATH = path.join(__dirname, '..', 'data', 'sessions.json');
-
-function ensureDir() {
-    const dir = path.dirname(SESSIONS_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-}
-
-function loadSessions() {
-    ensureDir();
-    if (!fs.existsSync(SESSIONS_PATH)) {
-        return [];
-    }
-    try {
-        const data = JSON.parse(fs.readFileSync(SESSIONS_PATH, 'utf-8'));
-        return Array.isArray(data) ? data : [];
-    } catch (e) {
-        return [];
-    }
-}
-
-function saveSessions(sessions) {
-    ensureDir();
-    fs.writeFileSync(SESSIONS_PATH, JSON.stringify(sessions, null, 2));
-    try {
-        const db = require('./db');
-        if (db.isMongoConnected()) {
-            db.saveCollection('sessions', sessions).catch(() => {});
-        }
-    } catch (e) {}
-}
-
-function createSession({ userId, type, ip = '', userAgent = '', maxAgeMs }) {
+async function createSession({ userId, type, ip = '', userAgent = '', maxAgeMs }) {
+    if (!userId) throw new Error('userId required');
     const now = Date.now();
     const defaultMaxAge = type === 'admin'
         ? 7 * 24 * 3600 * 1000
@@ -48,27 +15,22 @@ function createSession({ userId, type, ip = '', userAgent = '', maxAgeMs }) {
         type: type === 'admin' ? 'admin' : 'user',
         csrfToken: crypto.randomBytes(32).toString('hex'),
         createdAt: new Date(now).toISOString(),
-        expiresAt: new Date(now + ttl).toISOString(),
+        expiresAt: new Date(now + ttl), // BSON Date for MongoDB TTL index
         ip: String(ip || ''),
         userAgent: String(userAgent || '').slice(0, 300)
     };
 
-    // Prune expired sessions while saving
-    const sessions = loadSessions().filter(s => s && s.expiresAt && new Date(s.expiresAt).getTime() > now);
-    sessions.push(session);
-    saveSessions(sessions);
+    await db.insertOne('sessions', session);
     return session;
 }
 
-function getSession(token, expectedType = null) {
+async function getSession(token, expectedType = null) {
     if (!token || typeof token !== 'string') return null;
-    const sessions = loadSessions();
-    const now = Date.now();
-    const session = sessions.find(s => s && s.token === token);
+    const session = await db.findOne('sessions', { token });
     if (!session) return null;
 
-    if (!session.expiresAt || new Date(session.expiresAt).getTime() <= now) {
-        deleteSession(token);
+    if (!session.expiresAt || new Date(session.expiresAt).getTime() <= Date.now()) {
+        await deleteSession(token);
         return null;
     }
 
@@ -79,27 +41,16 @@ function getSession(token, expectedType = null) {
     return session;
 }
 
-function deleteSession(token) {
+async function deleteSession(token) {
     if (!token) return false;
-    const sessions = loadSessions();
-    const filtered = sessions.filter(s => s && s.token !== token);
-    if (filtered.length !== sessions.length) {
-        saveSessions(filtered);
-        return true;
-    }
-    return false;
+    const res = await db.deleteOne('sessions', { token });
+    return res.deletedCount > 0;
 }
 
-function deleteUserSessions(userId) {
-    if (!userId) return 0;
-    const target = String(userId);
-    const sessions = loadSessions();
-    const filtered = sessions.filter(s => s && s.userId !== target);
-    const removed = sessions.length - filtered.length;
-    if (removed > 0) {
-        saveSessions(filtered);
-    }
-    return removed;
+async function deleteUserSessions(userId) {
+    if (!userId) throw new Error('userId required');
+    const res = await db.deleteMany('sessions', { userId: String(userId) });
+    return res.deletedCount;
 }
 
 function verifyCsrfToken(session, candidate) {

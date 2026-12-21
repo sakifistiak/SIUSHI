@@ -1,12 +1,23 @@
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'users.json');
-const SETTINGS_PATH = path.join(__dirname, '..', 'data', 'settings.json');
+const USERS_COL = 'users';
+const LINK_CODES_COL = 'linkCodes';
+const SETTINGS_COL = 'settings';
 const BCRYPT_ROUNDS = 10;
 const MIN_PASSWORD_LENGTH = 8;
+
+const DEFAULT_SETTINGS = {
+    adminUsername: process.env.ADMIN_USERNAME || 'admin',
+    adminPasswordHash: process.env.ADMIN_PASSWORD ? bcrypt.hashSync(process.env.ADMIN_PASSWORD, BCRYPT_ROUNDS) : '',
+    registrationOpen: true,
+    pricing: {
+        free: { name: 'Free Trial', price: 0, period: '30 দিন', active: true },
+        pro: { name: 'Pro Executive', price: 299, period: 'মাসিক', active: true },
+        business: { name: 'Business VIP', price: 799, period: 'মাসিক', active: true }
+    }
+};
 
 function legacySha256Hash(password) {
     if (!password) return '';
@@ -32,7 +43,6 @@ function verifyPasswordWithMigration(password, storedHash) {
     if (storedHash.startsWith('$2')) {
         return { match: bcrypt.compareSync(password, storedHash), needsRehash: false };
     }
-    // Backward-compatible legacy sha256 verification
     const legacy = legacySha256Hash(password);
     if (safeEqualStrings(legacy, storedHash)) {
         return { match: true, needsRehash: true };
@@ -40,66 +50,44 @@ function verifyPasswordWithMigration(password, storedHash) {
     return { match: false, needsRehash: false };
 }
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+function normalizePhone(input) {
+    if (!input) return '';
+    let clean = String(input).replace(/[^0-9]/g, '');
+    if (clean.length === 11 && clean.startsWith('01')) {
+        clean = '88' + clean;
     }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ users: [], linkCodes: {} }, null, 2));
-    }
-    if (!fs.existsSync(SETTINGS_PATH)) {
-        const defaultSettings = {
-            adminUsername: process.env.ADMIN_USERNAME || 'admin',
-            adminPasswordHash: process.env.ADMIN_PASSWORD ? hashPassword(process.env.ADMIN_PASSWORD) : '',
-            registrationOpen: true,
-            pricing: {
-                free: { name: 'Free Trial', price: 0, period: '30 দিন', active: true },
-                pro: { name: 'Pro Executive', price: 299, period: 'মাসিক', active: true },
-                business: { name: 'Business VIP', price: 799, period: 'মাসিক', active: true }
-            }
-        };
-        fs.writeFileSync(SETTINGS_PATH, JSON.stringify(defaultSettings, null, 2));
-    }
-}
-
-function getSettings() {
-    initDB();
-    try {
-        return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8'));
-    } catch (e) {
-        return {
-            adminUsername: process.env.ADMIN_USERNAME || 'admin',
-            adminPasswordHash: '',
-            registrationOpen: true,
-            pricing: {}
-        };
-    }
-}
-
-function updateSettings(updates) {
-    initDB();
-    const current = getSettings();
-    const updated = { ...current, ...updates };
-    if (updates.adminPassword) {
-        updated.adminPasswordHash = hashPassword(updates.adminPassword);
-        delete updated.adminPassword;
-    }
-    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(updated, null, 2));
-    try {
-        const db = require('./db');
-        db.saveCollection('settings', updated).catch(e => {});
-    } catch(e) {}
-    return updated;
+    return clean;
 }
 
 if (!process.env.ADMIN_PASSWORD) {
     console.warn('⚠️ [Security Warning] ADMIN_PASSWORD env is not set. Admin login will be disabled unless a password hash is already configured.');
 }
 
-function authenticateAdmin(username, password) {
+async function getSettings() {
+    const doc = await db.findOne(SETTINGS_COL, { _id: 'config' });
+    if (doc) {
+        const clean = { ...DEFAULT_SETTINGS, ...doc };
+        delete clean._id;
+        return clean;
+    }
+    return { ...DEFAULT_SETTINGS, pricing: { ...DEFAULT_SETTINGS.pricing } };
+}
+
+async function updateSettings(updates) {
+    const current = await getSettings();
+    const next = { ...current, ...updates };
+    if (updates.adminPassword) {
+        next.adminPasswordHash = hashPassword(updates.adminPassword);
+        delete next.adminPassword;
+    }
+    delete next._id;
+    await db.updateOne(SETTINGS_COL, { _id: 'config' }, { $set: next }, { upsert: true });
+    return next;
+}
+
+async function authenticateAdmin(username, password) {
     if (!username || !password) return false;
-    const settings = getSettings();
+    const settings = await getSettings();
     const envUser = process.env.ADMIN_USERNAME || settings.adminUsername || 'admin';
     const envPass = process.env.ADMIN_PASSWORD;
 
@@ -119,7 +107,7 @@ function authenticateAdmin(username, password) {
     if (settings.adminPasswordHash) {
         const { match, needsRehash } = verifyPasswordWithMigration(password, settings.adminPasswordHash);
         if (match && needsRehash) {
-            updateSettings({ adminPasswordHash: hashPassword(password) });
+            await updateSettings({ adminPasswordHash: hashPassword(password) });
         }
         return match;
     }
@@ -127,90 +115,64 @@ function authenticateAdmin(username, password) {
     return false;
 }
 
-function loadUsersData() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        if (Array.isArray(data)) {
-            return { users: data, linkCodes: {} };
-        }
-        if (!data.users) data.users = [];
-        if (!data.linkCodes) data.linkCodes = {};
-        return data;
-    } catch (e) {
-        return { users: [], linkCodes: {} };
-    }
-}
-
-function saveUsersData(data) {
-    fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2));
-    try {
-        const db = require('./db');
-        db.saveCollection('users', data.users).catch(e => {});
-    } catch(e) {}
-}
-
-function normalizePhone(input) {
-    if (!input) return '';
-    let clean = input.replace(/[^0-9]/g, '');
-    if (clean.length === 11 && clean.startsWith('01')) {
-        clean = '88' + clean;
-    }
-    return clean;
-}
-
-function registerWebUser({ name, email, phone, password }) {
+async function registerWebUser({ name, email, phone, password }) {
     if (!password || String(password).length < MIN_PASSWORD_LENGTH) {
         return { success: false, error: `পাসওয়ার্ড কমপক্ষে ${MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।` };
     }
 
-    const data = loadUsersData();
     const cleanEmail = (email || '').toLowerCase().trim();
     const cleanPhone = normalizePhone(phone);
 
-    if (cleanEmail && data.users.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
-        return { success: false, error: 'এই ইমেইল দিয়ে ইতোমধ্যে একটি অ্যাকাউন্ট রয়েছে।' };
+    if (cleanEmail) {
+        const existingEmail = await db.findOne(USERS_COL, { email: cleanEmail });
+        if (existingEmail) {
+            return { success: false, error: 'এই ইমেইল দিয়ে ইতোমধ্যে একটি অ্যাকাউন্ট রয়েছে।' };
+        }
     }
-    if (cleanPhone && data.users.some(u => u.phone && u.phone === cleanPhone)) {
-        return { success: false, error: 'এই মোবাইল নম্বর দিয়ে ইতোমধ্যে একটি অ্যাকাউন্ট রয়েছে।' };
+    if (cleanPhone) {
+        const existingPhone = await db.findOne(USERS_COL, { phone: cleanPhone });
+        if (existingPhone) {
+            return { success: false, error: 'এই মোবাইল নম্বর দিয়ে ইতোমধ্যে একটি অ্যাকাউন্ট রয়েছে।' };
+        }
     }
 
     const newUser = {
         id: 'usr_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
         name: (name || 'User').trim(),
-        email: cleanEmail,
-        phone: cleanPhone,
+        email: cleanEmail || undefined,
+        phone: cleanPhone || undefined,
         passwordHash: hashPassword(password),
-        telegramChatId: null,
-        whatsappJid: cleanPhone ? `${cleanPhone}@s.whatsapp.net` : null,
-        whatsappLid: null,
-        whatsappPhone: cleanPhone || null,
+        telegramChatId: undefined,
+        whatsappJid: cleanPhone ? `${cleanPhone}@s.whatsapp.net` : undefined,
+        whatsappLid: undefined,
+        whatsappPhone: cleanPhone || undefined,
         plan: 'free',
         status: 'active',
-        planExpiresAt: null, // lifetime / free access for now
+        planExpiresAt: null,
         createdAt: new Date().toISOString()
     };
 
-    data.users.push(newUser);
-    saveUsersData(data);
+    // Strip undefined fields so sparse unique indexes work cleanly
+    Object.keys(newUser).forEach(k => newUser[k] === undefined && delete newUser[k]);
+
+    await db.insertOne(USERS_COL, newUser);
     console.log(`👤 [Web Register] User registered: ${newUser.name} (${newUser.email || newUser.phone})`);
     return { success: true, user: newUser };
 }
 
-function authenticateUser(login, password) {
+async function authenticateUser(login, password) {
     if (!login || !password) {
         return { success: false, error: 'ভুল ইমেইল/নম্বর অথবা পাসওয়ার্ড।' };
     }
 
-    const data = loadUsersData();
-    const cleanLogin = (login || '').toLowerCase().trim();
+    const cleanLogin = String(login).toLowerCase().trim();
     const cleanPhone = normalizePhone(login);
 
-    const user = data.users.find(u =>
-        (u.email && u.email.toLowerCase() === cleanLogin) ||
-        (u.phone && (u.phone === cleanPhone || u.phone === cleanLogin))
-    );
+    const orClauses = [{ email: cleanLogin }];
+    if (cleanPhone) orClauses.push({ phone: cleanPhone });
+    if (cleanLogin && cleanLogin !== cleanPhone) orClauses.push({ phone: cleanLogin });
 
+    const user = await db.findOne(USERS_COL, { $or: orClauses });
     if (!user) {
         return { success: false, error: 'ভুল ইমেইল/নম্বর অথবা পাসওয়ার্ড।' };
     }
@@ -224,94 +186,89 @@ function authenticateUser(login, password) {
         return { success: false, error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত রয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।' };
     }
 
-    // Transparently upgrade legacy sha256 hash to bcrypt on successful login
     if (needsRehash) {
-        user.passwordHash = hashPassword(password);
-        saveUsersData(data);
+        const newHash = hashPassword(password);
+        await db.updateOne(USERS_COL, { id: user.id }, { $set: { passwordHash: newHash } });
+        user.passwordHash = newHash;
         console.log(`🔐 [Security] Migrated password hash to bcrypt for user: ${user.id}`);
     }
 
     return { success: true, user };
 }
 
-function changeUserPassword(userId, newPassword) {
+async function changeUserPassword(userId, newPassword) {
+    if (!userId) throw new Error('userId required');
     if (!newPassword || String(newPassword).length < MIN_PASSWORD_LENGTH) {
         return { success: false, error: `পাসওয়ার্ড কমপক্ষে ${MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।` };
     }
-    const data = loadUsersData();
-    const user = data.users.find(u => u.id === userId);
+    const user = await getUserById(userId);
     if (!user) {
         return { success: false, error: 'ইউজার পাওয়া যায়নি।' };
     }
-    user.passwordHash = hashPassword(newPassword);
-    saveUsersData(data);
+    const newHash = hashPassword(newPassword);
+    await db.updateOne(USERS_COL, { id: userId }, { $set: { passwordHash: newHash } });
     try {
         const sessions = require('./sessions');
-        sessions.deleteUserSessions(userId);
-    } catch (e) {}
-    return { success: true, user };
+        await sessions.deleteUserSessions(userId);
+    } catch (_) {}
+    return { success: true, user: { ...user, passwordHash: newHash } };
 }
 
-function updateUserPlan(userId, { plan, status, expiresAt, name, phone, googleSheetsWebhookUrl }) {
-    const data = loadUsersData();
-    const user = data.users.find(u => u.id === userId);
+async function updateUserPlan(userId, { plan, status, expiresAt, name, phone, googleSheetsWebhookUrl }) {
+    if (!userId) throw new Error('userId required');
+    const user = await getUserById(userId);
     if (!user) return null;
 
-    if (plan !== undefined) user.plan = plan;
-    if (status !== undefined) user.status = status;
-    if (expiresAt !== undefined) user.planExpiresAt = expiresAt;
-    if (name !== undefined) user.name = name;
-    if (googleSheetsWebhookUrl !== undefined) user.googleSheetsWebhookUrl = googleSheetsWebhookUrl.trim();
+    const updates = {};
+    if (plan !== undefined) updates.plan = plan;
+    if (status !== undefined) updates.status = status;
+    if (expiresAt !== undefined) updates.planExpiresAt = expiresAt;
+    if (name !== undefined) updates.name = name;
+    if (googleSheetsWebhookUrl !== undefined) updates.googleSheetsWebhookUrl = googleSheetsWebhookUrl.trim();
     if (phone !== undefined) {
-        user.phone = normalizePhone(phone);
-        user.whatsappPhone = user.phone;
-        if (user.phone) user.whatsappJid = `${user.phone}@s.whatsapp.net`;
+        const normalized = normalizePhone(phone);
+        if (normalized) {
+            updates.phone = normalized;
+            updates.whatsappPhone = normalized;
+            updates.whatsappJid = `${normalized}@s.whatsapp.net`;
+        }
     }
 
-    saveUsersData(data);
+    if (Object.keys(updates).length > 0) {
+        await db.updateOne(USERS_COL, { id: userId }, { $set: updates });
+    }
+    return { ...user, ...updates };
+}
+
+async function deleteUser(userId) {
+    if (!userId) throw new Error('userId required');
+    const user = await getUserById(userId);
+    if (!user) return null;
+    await db.deleteOne(USERS_COL, { id: userId });
     return user;
 }
 
-function deleteUser(userId) {
-    const data = loadUsersData();
-    const idx = data.users.findIndex(u => u.id === userId);
-    if (idx !== -1) {
-        const [removed] = data.users.splice(idx, 1);
-        saveUsersData(data);
-        return removed;
-    }
-    return null;
-}
-
-function getOrCreateUser({ platform, id, name, phoneJid }) {
-    const data = loadUsersData();
+async function getOrCreateUser({ platform, id, name, phoneJid }) {
     const strId = String(id);
-    let user = null;
 
     if (platform === 'telegram') {
-        user = data.users.find(u => String(u.telegramChatId) === strId);
+        let user = await db.findOne(USERS_COL, { telegramChatId: strId });
         if (!user) {
             user = {
                 id: 'usr_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
                 name: name || 'Telegram User',
-                email: '',
-                phone: '',
                 passwordHash: '',
                 telegramChatId: strId,
-                whatsappJid: null,
-                whatsappLid: null,
-                whatsappPhone: null,
                 plan: 'free',
                 status: 'active',
                 planExpiresAt: null,
                 createdAt: new Date().toISOString()
             };
-            data.users.push(user);
-            saveUsersData(data);
+            await db.insertOne(USERS_COL, user);
             console.log(`👤 [New User Registered - Telegram] ID: ${user.id} | Telegram: ${strId}`);
         } else if (name && user.name !== name && !user.email) {
+            await db.updateOne(USERS_COL, { id: user.id }, { $set: { name } });
             user.name = name;
-            saveUsersData(data);
         }
         return user;
     }
@@ -320,43 +277,46 @@ function getOrCreateUser({ platform, id, name, phoneJid }) {
         const cleanFrom = strId.split('@')[0].split(':')[0];
         const cleanPhone = phoneJid ? phoneJid.split('@')[0].split(':')[0] : cleanFrom;
 
-        user = data.users.find(u => 
-            u.whatsappJid === strId || 
-            u.whatsappLid === strId ||
-            (u.whatsappPhone && u.whatsappPhone === cleanPhone) ||
-            (u.phone && u.phone === cleanPhone)
-        );
+        const orClauses = [
+            { whatsappJid: strId },
+            { whatsappLid: strId }
+        ];
+        if (cleanPhone) {
+            orClauses.push({ whatsappPhone: cleanPhone });
+            orClauses.push({ phone: cleanPhone });
+        }
 
+        let user = await db.findOne(USERS_COL, { $or: orClauses });
         if (!user) {
             user = {
                 id: 'usr_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
                 name: name || (cleanPhone.startsWith('880') ? '0' + cleanPhone.slice(2) : cleanPhone),
-                email: '',
-                phone: cleanPhone,
+                phone: cleanPhone || undefined,
                 passwordHash: '',
-                telegramChatId: null,
                 whatsappJid: strId.includes('@s.whatsapp.net') ? strId : (phoneJid || strId),
-                whatsappLid: strId.includes('@lid') ? strId : null,
-                whatsappPhone: cleanPhone,
+                whatsappLid: strId.includes('@lid') ? strId : undefined,
+                whatsappPhone: cleanPhone || undefined,
                 plan: 'free',
                 status: 'active',
                 planExpiresAt: null,
                 createdAt: new Date().toISOString()
             };
-            data.users.push(user);
-            saveUsersData(data);
+            Object.keys(user).forEach(k => user[k] === undefined && delete user[k]);
+            await db.insertOne(USERS_COL, user);
             console.log(`👤 [New User Registered - WhatsApp] ID: ${user.id} | WhatsApp: ${strId} (${cleanPhone})`);
         } else {
-            let updated = false;
+            const updates = {};
             if (strId.includes('@lid') && user.whatsappLid !== strId) {
+                updates.whatsappLid = strId;
                 user.whatsappLid = strId;
-                updated = true;
             }
             if (strId.includes('@s.whatsapp.net') && user.whatsappJid !== strId) {
+                updates.whatsappJid = strId;
                 user.whatsappJid = strId;
-                updated = true;
             }
-            if (updated) saveUsersData(data);
+            if (Object.keys(updates).length > 0) {
+                await db.updateOne(USERS_COL, { id: user.id }, { $set: updates });
+            }
         }
         return user;
     }
@@ -364,63 +324,71 @@ function getOrCreateUser({ platform, id, name, phoneJid }) {
     return null;
 }
 
-function getUserById(userId) {
+async function getUserById(userId) {
     if (!userId) return null;
-    const data = loadUsersData();
-    return data.users.find(u => u.id === userId) || null;
+    return db.findOne(USERS_COL, { id: userId });
 }
 
-function getAllUsers() {
-    return loadUsersData().users;
+/**
+ * Admin-only: fetch all registered users
+ */
+async function getAllUsersAdmin() {
+    return db.findMany(USERS_COL, {}, { sort: { createdAt: -1 } });
 }
 
-function generateLinkCode(userId) {
-    const data = loadUsersData();
+async function generateLinkCode(userId) {
+    if (!userId) throw new Error('userId required');
     const code = Math.floor(100000 + Math.random() * 900000).toString();
-    data.linkCodes[code] = {
+    const doc = {
+        code,
         userId,
-        expiresAt: Date.now() + 15 * 60 * 1000 // 15 mins
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000) // BSON Date for TTL index
     };
-    saveUsersData(data);
+    await db.insertOne(LINK_CODES_COL, doc);
     return code;
 }
 
-function linkAccountWithCode(code, platform, id, phoneJid) {
-    const data = loadUsersData();
+async function linkAccountWithCode(code, platform, id, phoneJid) {
     const cleanCode = (code || '').trim();
-    const entry = data.linkCodes[cleanCode];
+    const entry = await db.findOne(LINK_CODES_COL, { code: cleanCode });
 
     if (!entry) {
         return { success: false, message: 'সিঙ্ক কোডটি সঠিক নয় বা এটি আগে ব্যবহার করা হয়েছে।' };
     }
-    if (Date.now() > entry.expiresAt) {
-        delete data.linkCodes[cleanCode];
-        saveUsersData(data);
+    if (!entry.expiresAt || Date.now() > new Date(entry.expiresAt).getTime()) {
+        await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
         return { success: false, message: 'সিঙ্ক কোডের মেয়াদ শেষ হয়ে গেছে। নতুন কোড জেনারেট করে চেষ্টা করুন।' };
     }
 
-    const targetUser = data.users.find(u => u.id === entry.userId);
+    const targetUser = await getUserById(entry.userId);
     if (!targetUser) {
-        delete data.linkCodes[cleanCode];
-        saveUsersData(data);
+        await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
         return { success: false, message: 'মূল অ্যাকাউন্টটি পাওয়া যায়নি।' };
     }
 
     const strId = String(id);
     if (platform === 'telegram') {
-        data.users = data.users.filter(u => u.id === targetUser.id || String(u.telegramChatId) !== strId);
+        await db.deleteMany(USERS_COL, { telegramChatId: strId, id: { $ne: targetUser.id } });
+        await db.updateOne(USERS_COL, { id: targetUser.id }, { $set: { telegramChatId: strId } });
         targetUser.telegramChatId = strId;
     } else if (platform === 'whatsapp') {
         const cleanFrom = strId.split('@')[0].split(':')[0];
         const cleanPhone = phoneJid ? phoneJid.split('@')[0].split(':')[0] : cleanFrom;
-        data.users = data.users.filter(u => u.id === targetUser.id || (u.whatsappJid !== strId && u.whatsappPhone !== cleanPhone));
-        targetUser.whatsappJid = strId.includes('@s.whatsapp.net') ? strId : (phoneJid || strId);
-        if (strId.includes('@lid')) targetUser.whatsappLid = strId;
-        targetUser.whatsappPhone = cleanPhone;
+        await db.deleteMany(USERS_COL, {
+            id: { $ne: targetUser.id },
+            $or: [{ whatsappJid: strId }, { whatsappPhone: cleanPhone }]
+        });
+        const updates = {
+            whatsappJid: strId.includes('@s.whatsapp.net') ? strId : (phoneJid || strId),
+            whatsappPhone: cleanPhone
+        };
+        if (strId.includes('@lid')) updates.whatsappLid = strId;
+        await db.updateOne(USERS_COL, { id: targetUser.id }, { $set: updates });
+        Object.assign(targetUser, updates);
     }
 
-    delete data.linkCodes[cleanCode];
-    saveUsersData(data);
+    await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
     console.log(`🔗 [Account Linked] User: ${targetUser.id} successfully linked to ${platform}: ${strId}`);
     return { success: true, user: targetUser };
 }
@@ -428,7 +396,7 @@ function linkAccountWithCode(code, platform, id, phoneJid) {
 module.exports = {
     getOrCreateUser,
     getUserById,
-    getAllUsers,
+    getAllUsersAdmin,
     generateLinkCode,
     linkAccountWithCode,
     normalizePhone,

@@ -83,7 +83,7 @@ function persistSessionLocally() {
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(SESSION_FILE, JSON.stringify(payload, null, 2));
             if (db.isMongoConnected()) {
-                db.saveCollection('wa_session', payload).catch(() => {});
+                db.updateOne('wa_session', { _id: 'config' }, { $set: payload }, { upsert: true }).catch(() => {});
             }
         }
     } catch (e) {
@@ -214,7 +214,7 @@ async function startWhatsApp(onMessageReceived, onMediaReceived, onAudioReceived
             await db.waitForDatabase();
             if (db.isMongoConnected()) {
                 try {
-                    const dbSession = await db.loadCollection('wa_session', null);
+                    const dbSession = await db.findOne('wa_session', { _id: 'config' });
                     if (dbSession && dbSession.token) {
                         console.log('[WhatsApp Auth] Restoring session from MongoDB...');
                         restoreSessionFromBase64(dbSession.token);
@@ -272,7 +272,7 @@ async function startWhatsApp(onMessageReceived, onMediaReceived, onAudioReceived
                     fs.unlinkSync(SESSION_FILE);
                 }
                 if (db.isMongoConnected()) {
-                    db.saveCollection('wa_session', { token: null, updatedAt: new Date().toISOString() }).catch(() => {});
+                    db.updateOne('wa_session', { _id: 'config' }, { $set: { token: null, updatedAt: new Date().toISOString() } }, { upsert: true }).catch(() => {});
                 }
                 setTimeout(() => {
                     startWhatsApp(onMessageReceived, onMediaReceived, onAudioReceived, onPairingCode);

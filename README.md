@@ -41,3 +41,11 @@ Send any of these messages on **Telegram** or **WhatsApp**:
 - `tomorrow at 10am doctor appointment`
 
 When the time arrives, **both** Telegram and WhatsApp will ping you simultaneously!
+
+---
+
+## Important Deployment Notes
+- **Single-Instance Requirement:** The reminder scheduler (`node-schedule`) runs in memory inside the Node.js process. **Do NOT run more than one instance/replica** of this app at the same time, otherwise reminders and cron reports will fire multiple times.
+- **Database:** Set `MONGODB_URI` in production so MongoDB is the single source of truth for users, sessions, link codes, finance, dues, clients, urgent tasks, vault metadata, and reminders.
+- **Vault Files Storage:** Uploaded files in `vault_files/` are currently stored on the local disk (each record stores `sizeBytes`). On ephemeral hosts like Render, local files are wiped on redeploy — migrating binary storage to Cloudflare R2 / S3 is planned for a future phase.
+

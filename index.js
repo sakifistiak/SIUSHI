@@ -83,7 +83,7 @@ const MAIN_MENU_KEYBOARD = {
 
 // 2. Multi-User Notification Dispatchers
 async function sendUserNotification(userId, messageText, options = {}) {
-    const user = usersService.getUserById(userId);
+    const user = await usersService.getUserById(userId);
     if (!user) {
         console.warn('⚠️ sendUserNotification: User not found for id:', userId);
         return;
@@ -143,7 +143,7 @@ async function sendUserFile(userId, filePath, caption, mimeType) {
 function scheduleJob(reminder) {
     const targetDate = new Date(reminder.targetDate);
     if (targetDate.getTime() <= Date.now()) {
-        storage.markReminderDone(reminder.id);
+        storage.markReminderDone(reminder.userId, reminder.id).catch(() => {});
         return;
     }
 
@@ -160,12 +160,12 @@ function scheduleJob(reminder) {
             }
         };
         await sendUserNotification(reminder.userId, text, keyboard);
-        storage.markReminderDone(reminder.id);
+        await storage.markReminderDone(reminder.userId, reminder.id);
     });
 }
 
-function restoreReminders() {
-    const pending = storage.getPendingReminders();
+async function restoreReminders() {
+    const pending = await storage.getPendingRemindersAdmin();
     console.log(`📦 Restoring ${pending.length} pending reminders...`);
     pending.forEach(reminder => {
         scheduleJob(reminder);
@@ -189,7 +189,7 @@ function getUserHistory(userId) {
 async function processUserCommand(text, platform, userChatId, userId) {
     const cleanText = text.trim();
     recordHistory(userId, 'user', cleanText);
-    const user = usersService.getUserById(userId);
+    const user = await usersService.getUserById(userId);
 
     // Direct greeting check
     if (isGreeting(cleanText)) {
@@ -204,7 +204,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Direct account linking commands
     if (cleanText === '/link' || cleanText === 'লিঙ্ক' || cleanText === 'সিঙ্ক' || cleanText === 'sync') {
-        const code = usersService.generateLinkCode(userId);
+        const code = await usersService.generateLinkCode(userId);
         const instructions = platform === 'telegram'
             ? `🔗 *আপনার অ্যাকাউন্ট সিঙ্ক কোড:* 👉 \`${code}\` 👈\n\n` +
               `📱 *কীভাবে WhatsApp লিঙ্ক করবেন:*\n` +
@@ -223,7 +223,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
     if (cleanText.startsWith('/link ') || cleanText.startsWith('/link:') || cleanText.match(/^সিঙ্ক\s+([0-9]{6})/i)) {
         const parts = cleanText.split(/[\s:]+/);
         const code = parts[1];
-        const res = usersService.linkAccountWithCode(code, platform, userChatId);
+        const res = await usersService.linkAccountWithCode(code, platform, userChatId);
         let reply = '';
         if (res.success) {
             reply = `🎉 *অভিনন্দন! আপনার অ্যাকাউন্ট সফলভাবে লিঙ্ক হয়েছে!*\n\n` +
@@ -248,7 +248,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Direct Snooze & Done commands (WhatsApp & Telegram)
     if (/^(snooze|স্নুজ|১০\s*মিনিট\s*পর|10\s*min\s*por)$/i.test(cleanText)) {
-        const lastRem = storage.getLastReminderByUser(userId);
+        const lastRem = await storage.getLastReminderByUser(userId);
         const taskText = lastRem ? lastRem.taskText : 'রিমাইন্ডার';
         const targetDate = new Date(Date.now() + 10 * 60 * 1000);
         const newReminder = {
@@ -260,7 +260,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
             completed: false,
             createdAt: new Date().toISOString()
         };
-        storage.addReminder(newReminder);
+        await storage.addReminder(newReminder);
         scheduleJob(newReminder);
         const reply = `⏰ *১০ মিনিটের জন্য স্নুজ করা হলো!*\n📝 বিষয়: ${newReminder.taskText}\n১০ মিনিট পর আবার মনে করিয়ে দেব।`;
         recordHistory(userId, 'bot', reply);
@@ -268,10 +268,10 @@ async function processUserCommand(text, platform, userChatId, userId) {
     }
 
     if (/^(done|কাজ\s*শেষ|শেষ|হয়েছে|সম্পন্ন)$/i.test(cleanText)) {
-        urgent.confirmUrgentTask(userId);
-        const lastRem = storage.getLastReminderByUser(userId);
+        await urgent.confirmUrgentTask(userId);
+        const lastRem = await storage.getLastReminderByUser(userId);
         if (lastRem && !lastRem.completed) {
-            storage.markReminderDone(lastRem.id);
+            await storage.markReminderDone(userId, lastRem.id);
         }
         const reply = `✅ *কাজটি সম্পন্ন হিসেবে চিহ্নিত করা হলো! অ্যালার্ম ও রিমাইন্ডার বন্ধ।* 👍`;
         recordHistory(userId, 'bot', reply);
@@ -280,7 +280,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Active Reminders List
     if (/^(reminders|reminder\s*list|আমার\s*রিমাইন্ডার|রিমাইন্ডার\s*লিস্ট|রিমাইন্ডারসমূহ)$/i.test(cleanText)) {
-        const active = storage.getRemindersByUser(userId);
+        const active = await storage.getRemindersByUser(userId);
         if (active.length === 0) {
             const reply = `ℹ️ বর্তমানে আপনার কোনো পেন্ডিং রিমাইন্ডার নেই।\nনতুন রিমাইন্ডার সেট করতে লিখুন:\n- "কাল সকাল ১০টায় মিটিং"\n- "১০ মিনিট পর ওষুধ খাব"`;
             recordHistory(userId, 'bot', reply);
@@ -298,10 +298,10 @@ async function processUserCommand(text, platform, userChatId, userId) {
     // Cancel Reminder
     if (cleanText.startsWith('রিমাইন্ডার বাতিল') || cleanText.startsWith('/cancel_reminder') || cleanText.startsWith('cancel reminder')) {
         const targetId = cleanText.replace(/^(?:রিমাইন্ডার\s*বাতিল|cancel\s*reminder|\/cancel_reminder)\s*/i, '').trim();
-        const active = storage.getRemindersByUser(userId);
+        const active = await storage.getRemindersByUser(userId);
         const toCancel = active.find(r => r.id === targetId || r.taskText.toLowerCase().includes(targetId.toLowerCase()));
         if (toCancel) {
-            storage.cancelReminder(toCancel.id, userId);
+            await storage.cancelReminder(toCancel.id, userId);
             const reply = `✅ *রিমাইন্ডারটি সফলভাবে বাতিল করা হলো!*\n📝 *${toCancel.taskText}* (${toCancel.humanReadableTime})`;
             recordHistory(userId, 'bot', reply);
             return reply;
@@ -315,7 +315,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
     // High-Speed Local Finance Detection (0ms latency, zero calculation errors)
     const quickFin = finance.parseQuickFinance(cleanText);
     if (quickFin) {
-        const item = finance.addTransaction(userId, quickFin);
+        const item = await finance.addTransaction(userId, quickFin);
         const icon = item.type === 'income' ? '🟢 আয়' : '🔴 ব্যয়';
         const reply = `✅ *${icon} সফলভাবে যোগ হয়েছে!*\n\n💵 *পরিমাণ:* ${item.amount.toLocaleString('en-US')} ৳\n📁 *খাত:* ${item.category}\n📝 *নোট:* ${item.note || 'কোনো নোট নেই'}\n📅 *তারিখ:* ${item.date}`;
         recordHistory(userId, 'bot', reply);
@@ -330,7 +330,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle FINANCE_UPDATE_LAST
     if (intent === 'FINANCE_UPDATE_LAST' || (intent === 'FINANCE_ADD' && (!data.amount || data.amount <= 0))) {
-        const updated = finance.updateLastTransaction(userId, data);
+        const updated = await finance.updateLastTransaction(userId, data);
         if (updated) {
             const reply = `✏️ *আগের এন্ট্রি আপডেট করা হয়েছে!*\n\n💵 *পরিমাণ:* ${updated.amount.toLocaleString('en-US')} ৳\n📁 *খাত:* ${updated.category}\n📝 *নোট:* ${updated.note || 'কোনো নোট নেই'}`;
             recordHistory(userId, 'bot', reply);
@@ -344,7 +344,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle FINANCE_DELETE_LAST
     if (intent === 'FINANCE_DELETE_LAST') {
-        const deleted = finance.deleteLastTransaction(userId);
+        const deleted = await finance.deleteLastTransaction(userId);
         if (deleted) {
             const reply = `🗑️ *আগের ভুল এন্ট্রি সফলভাবে মুছে ফেলা হয়েছে!*\n\n❌ *মোছা এন্ট্রি:* ${deleted.category} (${deleted.amount} ৳) - ${deleted.note || ''}`;
             recordHistory(userId, 'bot', reply);
@@ -358,7 +358,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle FINANCE_ADD
     if (intent === 'FINANCE_ADD') {
-        const item = finance.addTransaction(userId, data);
+        const item = await finance.addTransaction(userId, data);
         const icon = item.type === 'income' ? '🟢 আয়' : '🔴 ব্যয়';
         const reply = `✅ *${icon} সফলভাবে যোগ হয়েছে!*\n\n💵 *পরিমাণ:* ${item.amount.toLocaleString('en-US')} ৳\n📁 *খাত:* ${item.category}\n📝 *নোট:* ${item.note || 'কোনো নোট নেই'}\n📅 *তারিখ:* ${item.date}`;
         recordHistory(userId, 'bot', reply);
@@ -367,14 +367,14 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle FINANCE_REPORT
     if (intent === 'FINANCE_REPORT') {
-        const reply = (data.period === 'month') ? finance.formatMonthlyReport(userId) : finance.formatDailyReport(userId);
+        const reply = (data.period === 'month') ? await finance.formatMonthlyReport(userId) : await finance.formatDailyReport(userId);
         recordHistory(userId, 'bot', reply);
         return reply;
     }
 
     // Handle DUE_ADD (দেনা-পাওনা যোগ)
     if (intent === 'DUE_ADD') {
-        const d = dues.addDue(userId, data);
+        const d = await dues.addDue(userId, data);
         const typeText = d.type === 'receivable' ? '🟢 পাওনা (আপনি পাবেন)' : '🔴 দেনা (আপনাকে দিতে হবে)';
         const reply = `🤝 *দেনা-পাওনা এন্ট্রি সেভ হয়েছে!*\n\n${typeText}\n👤 *ব্যক্তি:* ${d.personName}\n💵 *টাকা:* ${d.amount.toLocaleString('en-US')} ৳\n📝 *নোট:* ${d.note || 'কোনো নোট নেই'}`;
         recordHistory(userId, 'bot', reply);
@@ -383,14 +383,14 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle DUE_LIST
     if (intent === 'DUE_LIST') {
-        const reply = dues.formatDuesList(userId);
+        const reply = await dues.formatDuesList(userId);
         recordHistory(userId, 'bot', reply);
         return reply;
     }
 
     // Handle DUE_SETTLE
     if (intent === 'DUE_SETTLE') {
-        const settled = dues.settleDue(userId, data.personName);
+        const settled = await dues.settleDue(userId, data.personName);
         if (settled) {
             const reply = `✅ *পরিশোধ সম্পন্ন!*\n👤 ${settled.personName}-এর ${settled.amount.toLocaleString('en-US')} টাকার বকেয়া সফলভাবে পরিশোধ হিসেবে চিহ্নিত করা হলো! 👍`;
             recordHistory(userId, 'bot', reply);
@@ -404,7 +404,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle CLIENT_ADD
     if (intent === 'CLIENT_ADD') {
-        const p = clients.addProject(userId, data);
+        const p = await clients.addProject(userId, data);
         const reply = `✅ *ক্লায়েন্ট প্রজেক্ট যুক্ত হয়েছে!*\n\n👤 *ক্লায়েন্ট:* ${p.clientName}\n📝 *কাজ:* ${p.projectTask}\n⏰ *ডেলিভারি ডেডলাইন:* ${p.deadlineReadable}\n\n💡 ডেডলাইনের আগে আমি আপনাকে স্বয়ংক্রিয়ভাবে অ্যালার্ট দেব!`;
         recordHistory(userId, 'bot', reply);
         return reply;
@@ -412,14 +412,14 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle CLIENT_LIST
     if (intent === 'CLIENT_LIST') {
-        const reply = clients.formatClientList(userId);
+        const reply = await clients.formatClientList(userId);
         recordHistory(userId, 'bot', reply);
         return reply;
     }
 
     // Handle CLIENT_DONE
     if (intent === 'CLIENT_DONE') {
-        const p = clients.markProjectDone(userId, data.clientName);
+        const p = await clients.markProjectDone(userId, data.clientName);
         let reply = '';
         if (p) {
             reply = `🎉 *সাবাশ! কাজ কমপ্লিট!*\n👤 ক্লায়েন্ট: ${p.clientName}\n📝 কাজ: ${p.projectTask}\nপ্রজেক্টটি সফলভাবে সম্পন্ন হিসেবে চিহ্নিত করা হলো! 👍`;
@@ -432,7 +432,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle URGENT_ADD
     if (intent === 'URGENT_ADD') {
-        const u = urgent.addUrgentTask(userId, data);
+        const u = await urgent.addUrgentTask(userId, data);
         const firstTime = new Date(u.firstAlertISO).toLocaleString('en-US', { timeZone: 'Asia/Dhaka', hour12: true });
         const reply = `🚨 *নাছোড়বান্দা রিমাইন্ডার সেট করা হয়েছে!*\n\n📝 *বিষয়:* ${u.title}\n⏰ *প্রথম অ্যালার্ম:* ${firstTime}\n🔁 *ব্যবধান:* প্রতি ${u.repeatIntervalMins} মিনিট পর পর\n\n⚠️ *মনে রাখবেন:* নির্দিষ্ট সময় হলে এটি বারবার বাজতে থাকবে যতক্ষণ না আপনি চ্যাটে *"Done"* বা *"কাজ শেষ"* লিখবেন!`;
         recordHistory(userId, 'bot', reply);
@@ -441,7 +441,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle URGENT_CONFIRM
     if (intent === 'URGENT_CONFIRM') {
-        const confirmed = urgent.confirmUrgentTask(userId, data.keyword);
+        const confirmed = await urgent.confirmUrgentTask(userId, data.keyword);
         let reply = '';
         if (confirmed) {
             reply = `✅ *অভিনন্দন!* আপনি *"${confirmed.title}"* সম্পন্ন করেছেন।\nনাছোড়বান্দা অ্যালার্ম সফলভাবে বন্ধ করা হলো! 🎯`;
@@ -454,8 +454,8 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle VAULT_SEARCH
     if (intent === 'VAULT_SEARCH') {
-        const match = vault.searchAttachment(userId, data.query);
-        if (match) {
+        const match = await vault.searchAttachment(userId, data.query);
+        if (match && match.userId === userId) {
             if (platform === 'telegram') {
                 if (match.mimeType.startsWith('image/')) {
                     telegramBot.sendPhoto(userChatId, match.storedPath, { caption: `📄 ${match.caption || match.originalName}` });
@@ -477,7 +477,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 
     // Handle VAULT_LIST
     if (intent === 'VAULT_LIST') {
-        const reply = vault.listVaultFiles(userId);
+        const reply = await vault.listVaultFiles(userId);
         recordHistory(userId, 'bot', reply);
         return reply;
     }
@@ -501,7 +501,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
                 createdAt: new Date().toISOString()
             };
 
-            storage.addReminder(reminder);
+            await storage.addReminder(reminder);
             scheduleJob(reminder);
         }
 
@@ -529,7 +529,7 @@ async function processUserCommand(text, platform, userChatId, userId) {
 telegramBot.on('message', async (msg) => {
     const chatId = msg.chat.id;
     const senderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.from?.username || 'Telegram User';
-    const user = usersService.getOrCreateUser({ platform: 'telegram', id: chatId, name: senderName });
+    const user = await usersService.getOrCreateUser({ platform: 'telegram', id: chatId, name: senderName });
 
     // Check if voice / audio message
     if (msg.voice || msg.audio) {
@@ -581,7 +581,7 @@ telegramBot.on('message', async (msg) => {
             const buffer = Buffer.from(arrayBuffer);
 
             const caption = msg.caption ? msg.caption.trim() : originalName;
-            const saved = vault.saveAttachment(user.id, { buffer, originalName, caption, mimeType });
+            const saved = await vault.saveAttachment(user.id, { buffer, originalName, caption, mimeType });
 
             return telegramBot.sendMessage(chatId, 
                 `✅ *ডকুমেন্ট ভল্টে সংরক্ষিত হয়েছে!*\n\n` +
@@ -618,29 +618,29 @@ telegramBot.on('message', async (msg) => {
 telegramBot.on('callback_query', async (query) => {
     const chatId = query.message.chat.id;
     const senderName = [query.from?.first_name, query.from?.last_name].filter(Boolean).join(' ') || query.from?.username || 'Telegram User';
-    const user = usersService.getOrCreateUser({ platform: 'telegram', id: chatId, name: senderName });
+    const user = await usersService.getOrCreateUser({ platform: 'telegram', id: chatId, name: senderName });
     const data = query.data;
 
     try {
         await telegramBot.answerCallbackQuery(query.id);
 
         if (data === 'btn_fin_today') {
-            return telegramBot.sendMessage(chatId, finance.formatDailyReport(user.id), { parse_mode: 'Markdown' });
+            return telegramBot.sendMessage(chatId, await finance.formatDailyReport(user.id), { parse_mode: 'Markdown' });
         }
         if (data === 'btn_fin_month') {
-            return telegramBot.sendMessage(chatId, finance.formatMonthlyReport(user.id), { parse_mode: 'Markdown' });
+            return telegramBot.sendMessage(chatId, await finance.formatMonthlyReport(user.id), { parse_mode: 'Markdown' });
         }
         if (data === 'btn_dues') {
-            return telegramBot.sendMessage(chatId, dues.formatDuesList(user.id), { parse_mode: 'Markdown' });
+            return telegramBot.sendMessage(chatId, await dues.formatDuesList(user.id), { parse_mode: 'Markdown' });
         }
         if (data === 'btn_clients') {
-            return telegramBot.sendMessage(chatId, clients.formatClientList(user.id), { parse_mode: 'Markdown' });
+            return telegramBot.sendMessage(chatId, await clients.formatClientList(user.id), { parse_mode: 'Markdown' });
         }
         if (data === 'btn_vault') {
-            return telegramBot.sendMessage(chatId, vault.listVaultFiles(user.id), { parse_mode: 'Markdown' });
+            return telegramBot.sendMessage(chatId, await vault.listVaultFiles(user.id), { parse_mode: 'Markdown' });
         }
         if (data === 'btn_link') {
-            const code = usersService.generateLinkCode(user.id);
+            const code = await usersService.generateLinkCode(user.id);
             return telegramBot.sendMessage(chatId,
                 `🔗 *আপনার অ্যাকাউন্ট সিঙ্ক কোড:* 👉 \`${code}\` 👈\n\n` +
                 `📱 *কীভাবে WhatsApp লিঙ্ক করবেন:*\n` +
@@ -660,7 +660,7 @@ telegramBot.on('callback_query', async (query) => {
             return telegramBot.sendMessage(chatId, reply, { parse_mode: 'Markdown' });
         }
         if (data === 'btn_fin_delete') {
-            const deleted = finance.deleteLastTransaction(user.id);
+            const deleted = await finance.deleteLastTransaction(user.id);
             if (deleted) {
                 return telegramBot.sendMessage(chatId, `🗑️ *শেষ খরচটি মুছে ফেলা হয়েছে!*\n${deleted.category}: ${deleted.amount} ৳ (${deleted.note || ''})`, { parse_mode: 'Markdown' });
             } else {
@@ -669,14 +669,21 @@ telegramBot.on('callback_query', async (query) => {
         }
         if (data.startsWith('done_')) {
             const remId = data.replace('done_', '');
-            storage.markReminderDone(remId);
-            urgent.confirmUrgentTask(user.id);
+            const rem = await storage.getReminderById(user.id, remId);
+            if (!rem || rem.userId !== user.id) {
+                return telegramBot.sendMessage(chatId, '❌ এই রিমাইন্ডারটি আপনার অ্যাকাউন্টের নয় বা পাওয়া যায়নি।');
+            }
+            await storage.markReminderDone(user.id, remId);
+            await urgent.confirmUrgentTask(user.id, remId);
             return telegramBot.sendMessage(chatId, `✅ *কাজটি সম্পন্ন হিসেবে চিহ্নিত করা হলো! অ্যালার্ম বন্ধ।* 👍`);
         }
         if (data.startsWith('snooze_')) {
             const oldId = data.replace('snooze_', '');
-            const oldRem = storage.getReminderById(oldId);
-            const taskText = oldRem ? oldRem.taskText : 'রিমাইন্ডার';
+            const oldRem = await storage.getReminderById(user.id, oldId);
+            if (!oldRem || oldRem.userId !== user.id) {
+                return telegramBot.sendMessage(chatId, '❌ এই রিমাইন্ডারটি আপনার অ্যাকাউন্টের নয় বা পাওয়া যায়নি।');
+            }
+            const taskText = oldRem.taskText || 'রিমাইন্ডার';
             const targetDate = new Date(Date.now() + 10 * 60 * 1000);
             const newReminder = {
                 id: 'rem_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
@@ -687,7 +694,7 @@ telegramBot.on('callback_query', async (query) => {
                 completed: false,
                 createdAt: new Date().toISOString()
             };
-            storage.addReminder(newReminder);
+            await storage.addReminder(newReminder);
             scheduleJob(newReminder);
             return telegramBot.sendMessage(chatId, `⏰ *১০ মিনিটের জন্য স্নুজ করা হলো!*\n📝 বিষয়: ${newReminder.taskText}\n১০ মিনিট পর আবার মনে করিয়ে দেব।`);
         }
@@ -705,7 +712,7 @@ async function handleWhatsAppText(from, text, msg) {
         ? msg.key.remoteJid 
         : (msg?.key?.participant?.includes('@s.whatsapp.net') ? msg.key.participant : null);
 
-    const user = usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
+    const user = await usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
     console.log(`💬 [WhatsApp User: ${user.name} (${user.id})] Command: "${text}"`);
 
     if (text === '/start') {
@@ -732,7 +739,7 @@ async function handleWhatsAppText(from, text, msg) {
 async function handleWhatsAppVoice(from, audioBuffer, mimeType, msg) {
     const senderName = msg?.pushName || '';
     const phoneJid = msg?.key?.remoteJid?.includes('@s.whatsapp.net') ? msg.key.remoteJid : null;
-    const user = usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
+    const user = await usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
 
     try {
         await sendWhatsAppMessage(from, '🎙️ আপনার ভয়েস মেসেজ শুনছি...');
@@ -755,11 +762,11 @@ async function handleWhatsAppVoice(from, audioBuffer, mimeType, msg) {
 async function handleWhatsAppMedia(from, buffer, originalName, caption, mimeType, msg) {
     const senderName = msg?.pushName || '';
     const phoneJid = msg?.key?.remoteJid?.includes('@s.whatsapp.net') ? msg.key.remoteJid : null;
-    const user = usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
+    const user = await usersService.getOrCreateUser({ platform: 'whatsapp', id: from, name: senderName, phoneJid });
 
     try {
         const finalCaption = caption ? caption.trim() : originalName;
-        const saved = vault.saveAttachment(user.id, { buffer, originalName, caption: finalCaption, mimeType });
+        const saved = await vault.saveAttachment(user.id, { buffer, originalName, caption: finalCaption, mimeType });
 
         return sendWhatsAppMessage(from,
             `✅ ডকুমেন্ট ভল্টে সংরক্ষিত হয়েছে!\n\n` +
@@ -777,11 +784,11 @@ async function handleWhatsAppMedia(from, buffer, originalName, caption, mimeType
 // 1. Daily Finance Report at 10:00 PM (22:00 Dhaka Time) for each user
 schedule.scheduleJob('0 22 * * *', async () => {
     console.log('⏰ [Cron] Running Daily Finance Reports for all users (10:00 PM)...');
-    const allUsers = usersService.getAllUsers();
+    const allUsers = await usersService.getAllUsersAdmin();
     for (const u of allUsers) {
-        const summary = finance.getDailySummary(u.id);
+        const summary = await finance.getDailySummary(u.id);
         if (summary.items.length > 0) {
-            const report = finance.formatDailyReport(u.id);
+            const report = await finance.formatDailyReport(u.id);
             await sendUserNotification(u.id, `🌙 *রাত ১০টা: দিন শেষের আর্থিক হিসাব!*\n\n` + report);
         }
     }
@@ -790,9 +797,9 @@ schedule.scheduleJob('0 22 * * *', async () => {
 // 2. Monthly Finance Report on the 1st of every month at 9:00 AM for each user
 schedule.scheduleJob('0 9 1 * *', async () => {
     console.log('⏰ [Cron] Running Monthly Finance Reports for all users...');
-    const allUsers = usersService.getAllUsers();
+    const allUsers = await usersService.getAllUsersAdmin();
     for (const u of allUsers) {
-        const report = finance.formatMonthlyReport(u.id);
+        const report = await finance.formatMonthlyReport(u.id);
         await sendUserNotification(u.id, `🗓️ *নতুন মাসের শুরু: বিগত মাসের আর্থিক রিপোর্ট!*\n\n` + report);
     }
 });
@@ -800,11 +807,11 @@ schedule.scheduleJob('0 9 1 * *', async () => {
 // 3. Morning Client Deadlines Briefing at 9:00 AM for each user
 schedule.scheduleJob('0 9 * * *', async () => {
     console.log('⏰ [Cron] Running Morning Client Briefing for all users (9:00 AM)...');
-    const allUsers = usersService.getAllUsers();
+    const allUsers = await usersService.getAllUsersAdmin();
     for (const u of allUsers) {
-        const pending = clients.getPendingProjects(u.id);
+        const pending = await clients.getPendingProjects(u.id);
         if (pending.length > 0) {
-            const clientList = clients.formatClientList(u.id);
+            const clientList = await clients.formatClientList(u.id);
             await sendUserNotification(u.id, `☀️ *শুভ সকাল! আজকের ক্লায়েন্ট প্রজেক্ট আপডেট:*\n\n` + clientList);
         }
     }
@@ -812,7 +819,7 @@ schedule.scheduleJob('0 9 * * *', async () => {
 
 // 4. Urgent Nagging Alarm Checker (Every 1 minute)
 schedule.scheduleJob('*/1 * * * *', async () => {
-    const dueTasks = urgent.getDueTasks();
+    const dueTasks = await urgent.getDueTasksAdmin();
     for (const t of dueTasks) {
         const keyboard = {
             reply_markup: {

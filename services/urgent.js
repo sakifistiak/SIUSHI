@@ -1,106 +1,80 @@
-const fs = require('fs');
-const path = require('path');
+const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'urgent.json');
+const COLLECTION = 'urgent';
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ tasks: [] }, null, 2));
-    }
+function assertUserId(userId) {
+    if (!userId) throw new Error('userId required');
 }
 
-function getTasks() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        return data.tasks || [];
-    } catch (e) {
-        return [];
-    }
-}
-
-function saveTasks(tasks) {
-    fs.writeFileSync(DB_PATH, JSON.stringify({ tasks }, null, 2));
-}
-
-function addUrgentTask(userId, { title, firstAlertISO, repeatIntervalMins }) {
-    const list = getTasks();
-    const interval = Math.max(parseInt(repeatIntervalMins, 10) || 15, 2); // default 15 mins
+async function addUrgentTask(userId, { title, firstAlertISO, repeatIntervalMins }) {
+    assertUserId(userId);
+    const interval = Math.max(parseInt(repeatIntervalMins, 10) || 15, 2);
     const item = {
         id: 'urg_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-        userId: userId || 'default',
+        userId,
         title: title || 'জরুরি কাজ / পরীক্ষা',
-        firstAlertISO: firstAlertISO,
+        firstAlertISO,
         nextAlertISO: firstAlertISO,
         repeatIntervalMins: interval,
         alertCount: 0,
         status: 'active',
         createdAt: new Date().toISOString()
     };
-    list.push(item);
-    saveTasks(list);
+    await db.insertOne(COLLECTION, item);
     return item;
 }
 
-function confirmUrgentTask(userId, query) {
-    const list = getTasks();
-    const activeTasks = list.filter(t => 
-        t.status === 'active' && 
-        (!userId || t.userId === userId || (!t.userId && userId === 'default'))
-    );
+async function confirmUrgentTask(userId, query) {
+    assertUserId(userId);
+    const activeTasks = await getActiveTasks(userId);
     if (activeTasks.length === 0) return null;
 
+    let target = null;
     if (query && query.trim() !== 'done' && query.trim() !== 'শেষ' && query.trim() !== 'completed') {
         const clean = query.toLowerCase().trim();
-        const found = activeTasks.find(t => t.id === clean || t.title.toLowerCase().includes(clean));
-        if (found) {
-            found.status = 'confirmed';
-            found.confirmedAt = new Date().toISOString();
-            saveTasks(list);
-            return found;
-        }
+        target = activeTasks.find(t => t.id === clean || t.title.toLowerCase().includes(clean)) || null;
+    }
+    if (!target) {
+        target = activeTasks[0];
     }
 
-    const target = activeTasks[0];
-    target.status = 'confirmed';
-    target.confirmedAt = new Date().toISOString();
-    saveTasks(list);
-    return target;
+    const confirmedAt = new Date().toISOString();
+    await db.updateOne(COLLECTION, { id: target.id, userId }, { $set: { status: 'confirmed', confirmedAt } });
+    return { ...target, status: 'confirmed', confirmedAt };
 }
 
-function getDueTasks() {
-    const list = getTasks();
+/**
+ * Scheduler-only (system-wide): find active urgent tasks due right now and advance nextAlertISO
+ */
+async function getDueTasksAdmin() {
+    const active = await db.findMany(COLLECTION, { status: 'active' });
     const now = Date.now();
     const due = [];
 
-    list.forEach(t => {
-        if (t.status === 'active' && new Date(t.nextAlertISO).getTime() <= now) {
-            due.push(t);
-            t.alertCount = (t.alertCount || 0) + 1;
-            t.nextAlertISO = new Date(now + t.repeatIntervalMins * 60 * 1000).toISOString();
+    for (const t of active) {
+        if (new Date(t.nextAlertISO).getTime() <= now) {
+            const alertCount = (t.alertCount || 0) + 1;
+            const nextAlertISO = new Date(now + t.repeatIntervalMins * 60 * 1000).toISOString();
+            await db.updateOne(
+                COLLECTION,
+                { id: t.id, userId: t.userId },
+                { $set: { alertCount, nextAlertISO } }
+            );
+            due.push({ ...t, alertCount, nextAlertISO });
         }
-    });
-
-    if (due.length > 0) {
-        saveTasks(list);
     }
+
     return due;
 }
 
-function getActiveTasks(userId) {
-    return getTasks().filter(t => 
-        t.status === 'active' && 
-        (!userId || t.userId === userId || (!t.userId && userId === 'default'))
-    );
+async function getActiveTasks(userId) {
+    assertUserId(userId);
+    return db.findMany(COLLECTION, { userId, status: 'active' }, { sort: { createdAt: 1 } });
 }
 
 module.exports = {
     addUrgentTask,
     confirmUrgentTask,
-    getDueTasks,
+    getDueTasksAdmin,
     getActiveTasks
 };

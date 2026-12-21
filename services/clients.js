@@ -1,37 +1,16 @@
-const fs = require('fs');
-const path = require('path');
+const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'clients.json');
+const COLLECTION = 'clients';
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ projects: [] }, null, 2));
-    }
+function assertUserId(userId) {
+    if (!userId) throw new Error('userId required');
 }
 
-function getProjects() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        return data.projects || [];
-    } catch (e) {
-        return [];
-    }
-}
-
-function saveProjects(projects) {
-    fs.writeFileSync(DB_PATH, JSON.stringify({ projects }, null, 2));
-}
-
-function addProject(userId, { clientName, projectTask, deadlineISO, fee }) {
-    const list = getProjects();
+async function addProject(userId, { clientName, projectTask, deadlineISO, fee }) {
+    assertUserId(userId);
     const item = {
         id: 'cp_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-        userId: userId || 'default',
+        userId,
         clientName: clientName || 'ক্লায়েন্ট',
         projectTask: projectTask || 'প্রজেক্ট কাজ',
         deadlineISO: deadlineISO,
@@ -40,39 +19,34 @@ function addProject(userId, { clientName, projectTask, deadlineISO, fee }) {
         status: 'pending',
         createdAt: new Date().toISOString()
     };
-    list.push(item);
-    saveProjects(list);
+    await db.insertOne(COLLECTION, item);
     return item;
 }
 
-function getPendingProjects(userId) {
-    const list = getProjects();
-    return list.filter(p => p.status === 'pending' && (!userId || p.userId === userId || (!p.userId && userId === 'default')));
+async function getPendingProjects(userId) {
+    assertUserId(userId);
+    return db.findMany(COLLECTION, { userId, status: 'pending' }, { sort: { createdAt: -1 } });
 }
 
-function markProjectDone(userId, query) {
-    const list = getProjects();
+async function markProjectDone(userId, query) {
+    assertUserId(userId);
     const clean = (query || '').toLowerCase().trim();
-    const item = list.find(p => 
-        p.status === 'pending' && 
-        (!userId || p.userId === userId || (!p.userId && userId === 'default')) && (
-            p.id === clean || 
-            p.clientName.toLowerCase().includes(clean) || 
-            p.projectTask.toLowerCase().includes(clean)
-        )
+    const pending = await getPendingProjects(userId);
+    const item = pending.find(p =>
+        p.id === clean ||
+        p.clientName.toLowerCase().includes(clean) ||
+        p.projectTask.toLowerCase().includes(clean)
     );
+    if (!item) return null;
 
-    if (item) {
-        item.status = 'completed';
-        item.completedAt = new Date().toISOString();
-        saveProjects(list);
-        return item;
-    }
-    return null;
+    const completedAt = new Date().toISOString();
+    await db.updateOne(COLLECTION, { id: item.id, userId }, { $set: { status: 'completed', completedAt } });
+    return { ...item, status: 'completed', completedAt };
 }
 
-function formatClientList(userId) {
-    const pending = getPendingProjects(userId);
+async function formatClientList(userId) {
+    assertUserId(userId);
+    const pending = await getPendingProjects(userId);
     if (pending.length === 0) {
         return `🎉 আপনার বর্তমানে কোনো পেন্ডিং ক্লায়েন্ট প্রজেক্ট নেই! সব কাজ শেষ।`;
     }

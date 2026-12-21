@@ -1,69 +1,66 @@
 const fs = require('fs');
 const path = require('path');
+const db = require('./db');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'vault.json');
+const COLLECTION = 'vault';
 const VAULT_DIR = path.join(__dirname, '..', 'vault_files');
 
-function initDB() {
-    const dir = path.dirname(DB_PATH);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(DB_PATH)) {
-        fs.writeFileSync(DB_PATH, JSON.stringify({ files: [] }, null, 2));
-    }
+// NOTE (Phase 2.3): Local disk storage in vault_files/ is ephemeral on Render.
+// Future phase should migrate binary blobs to Cloudflare R2 / S3.
+
+function ensureVaultDir() {
     if (!fs.existsSync(VAULT_DIR)) {
         fs.mkdirSync(VAULT_DIR, { recursive: true });
     }
 }
 
-function getFiles() {
-    initDB();
-    try {
-        const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
-        return data.files || [];
-    } catch (e) {
-        return [];
-    }
+function assertUserId(userId) {
+    if (!userId) throw new Error('userId required');
 }
 
-function saveFiles(files) {
-    fs.writeFileSync(DB_PATH, JSON.stringify({ files }, null, 2));
-}
+async function saveAttachment(userId, { buffer, originalName, caption, mimeType }) {
+    assertUserId(userId);
+    ensureVaultDir();
 
-function saveAttachment(userId, { buffer, originalName, caption, mimeType }) {
-    initDB();
     const safeName = (originalName || 'file_' + Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_');
     const storedFileName = `${Date.now()}_${safeName}`;
     const storedPath = path.join(VAULT_DIR, storedFileName);
 
     fs.writeFileSync(storedPath, buffer);
+    const sizeBytes = Buffer.isBuffer(buffer) ? buffer.length : fs.statSync(storedPath).size;
 
     const record = {
         id: 'doc_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-        userId: userId || 'default',
+        userId,
         originalName: originalName || storedFileName,
-        storedPath: storedPath,
+        storedPath,
         caption: (caption || '').trim(),
         mimeType: mimeType || 'application/octet-stream',
+        sizeBytes,
+        status: 'active',
         createdAt: new Date().toISOString()
     };
 
-    const list = getFiles();
-    list.push(record);
-    saveFiles(list);
+    await db.insertOne(COLLECTION, record);
     return record;
 }
 
-function searchAttachment(userId, query) {
-    const list = getFiles();
-    if (!query || list.length === 0) return null;
+async function getAttachmentById(userId, id) {
+    assertUserId(userId);
+    if (!id) return null;
+    const file = await db.findOne(COLLECTION, { id, userId, status: 'active' });
+    if (!file || file.userId !== userId) return null;
+    return file;
+}
 
-    const userFiles = list.filter(f => !userId || f.userId === userId || (!f.userId && userId === 'default'));
+async function searchAttachment(userId, query) {
+    assertUserId(userId);
+    if (!query) return null;
+
+    const userFiles = await db.findMany(COLLECTION, { userId, status: 'active' });
     if (userFiles.length === 0) return null;
 
     const terms = query.toLowerCase().split(/\s+/).filter(t => t.length > 1);
-    
     let bestMatch = null;
     let highestScore = 0;
 
@@ -71,9 +68,7 @@ function searchAttachment(userId, query) {
         const text = `${file.originalName} ${file.caption}`.toLowerCase();
         let score = 0;
         for (const term of terms) {
-            if (text.includes(term)) {
-                score += 1;
-            }
+            if (text.includes(term)) score += 1;
         }
         if (score > highestScore) {
             highestScore = score;
@@ -81,15 +76,15 @@ function searchAttachment(userId, query) {
         }
     }
 
-    if (highestScore > 0 && fs.existsSync(bestMatch.storedPath)) {
+    if (highestScore > 0 && bestMatch && bestMatch.userId === userId && fs.existsSync(bestMatch.storedPath)) {
         return bestMatch;
     }
     return null;
 }
 
-function listVaultFiles(userId) {
-    const list = getFiles();
-    const userFiles = list.filter(f => !userId || f.userId === userId || (!f.userId && userId === 'default'));
+async function listVaultFiles(userId) {
+    assertUserId(userId);
+    const userFiles = await db.findMany(COLLECTION, { userId, status: 'active' }, { sort: { createdAt: -1 } });
     if (userFiles.length === 0) {
         return `📂 আপনার ভল্টে বর্তমানে কোনো ফাইল বা ডকুমেন্ট সংরক্ষিত নেই।`;
     }
@@ -97,7 +92,8 @@ function listVaultFiles(userId) {
     let msg = `📂 *আপনার ভল্টে সংরক্ষিত ডকুমেন্টসমূহ:*\n`;
     msg += `━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
     userFiles.forEach((f, idx) => {
-        msg += `${idx + 1}. 📄 *${f.caption || f.originalName}*\n`;
+        const sizeKb = typeof f.sizeBytes === 'number' ? ` (${Math.max(1, Math.round(f.sizeBytes / 1024))} KB)` : '';
+        msg += `${idx + 1}. 📄 *${f.caption || f.originalName}*${sizeKb}\n`;
         msg += `   📎 নাম: \`${f.originalName}\`\n\n`;
     });
     msg += `💡 যেকোনো ফাইল পেতে লিখুন: *"আমার [ফাইলের নাম] পাঠাও"*`;
@@ -106,6 +102,7 @@ function listVaultFiles(userId) {
 
 module.exports = {
     saveAttachment,
+    getAttachmentById,
     searchAttachment,
     listVaultFiles
 };

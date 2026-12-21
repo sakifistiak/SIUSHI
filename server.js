@@ -60,29 +60,37 @@ const authLimiter = rateLimit({
 });
 
 // Auth Middlewares
-function requireAdmin(req, res, next) {
-    const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
-    const session = sessionsService.getSession(token, 'admin');
-    if (session) {
-        req.adminSession = session;
-        return next();
-    }
-    return res.redirect('/admin/login');
-}
-
-function requireUser(req, res, next) {
-    const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
-    const session = sessionsService.getSession(token, 'user');
-    if (session) {
-        const user = usersService.getUserById(session.userId);
-        if (user && user.status !== 'suspended') {
-            req.user = user;
-            req.userSession = session;
+async function requireAdmin(req, res, next) {
+    try {
+        const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
+        const session = await sessionsService.getSession(token, 'admin');
+        if (session) {
+            req.adminSession = session;
             return next();
         }
-        sessionsService.deleteSession(token);
+        return res.redirect('/admin/login');
+    } catch (err) {
+        return res.redirect('/admin/login');
     }
-    return res.redirect('/?tab=login');
+}
+
+async function requireUser(req, res, next) {
+    try {
+        const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
+        const session = await sessionsService.getSession(token, 'user');
+        if (session) {
+            const user = await usersService.getUserById(session.userId);
+            if (user && user.status !== 'suspended') {
+                req.user = user;
+                req.userSession = session;
+                return next();
+            }
+            await sessionsService.deleteSession(token);
+        }
+        return res.redirect('/?tab=login');
+    } catch (err) {
+        return res.redirect('/?tab=login');
+    }
 }
 
 function requireCsrf(sessionProp) {
@@ -96,8 +104,8 @@ function requireCsrf(sessionProp) {
     };
 }
 
-function sendTransactionsCsv(res, transactions) {
-    const allUsers = usersService.getAllUsers();
+async function sendTransactionsCsv(res, transactions) {
+    const allUsers = await usersService.getAllUsersAdmin();
     const usersMap = {};
     for (const u of allUsers) {
         usersMap[u.id] = u;
@@ -329,10 +337,10 @@ const ICONS = {
 // ---------------- 1. PUBLIC ROUTES ----------------
 
 // Landing page with Login / Register tabs
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
     const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
-    const session = sessionsService.getSession(token, 'user');
-    if (session && usersService.getUserById(session.userId)) {
+    const session = await sessionsService.getSession(token, 'user');
+    if (session && await usersService.getUserById(session.userId)) {
         return res.redirect('/dashboard');
     }
 
@@ -552,7 +560,7 @@ app.get('/', (req, res) => {
 });
 
 // Process Web User Registration
-app.post('/register', authLimiter, (req, res) => {
+app.post('/register', authLimiter, async (req, res) => {
     const { name, email, phone, password } = req.body;
     if (!name || !phone || !password) {
         return res.redirect('/?tab=register&error=' + encodeURIComponent('নাম, মোবাইল নম্বর এবং পাসওয়ার্ড দেওয়া আবশ্যক।'));
@@ -561,12 +569,12 @@ app.post('/register', authLimiter, (req, res) => {
         return res.redirect('/?tab=register&error=' + encodeURIComponent(`পাসওয়ার্ড কমপক্ষে ${usersService.MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।`));
     }
 
-    const result = usersService.registerWebUser({ name, email, phone, password });
+    const result = await usersService.registerWebUser({ name, email, phone, password });
     if (!result.success) {
         return res.redirect('/?tab=register&error=' + encodeURIComponent(result.error));
     }
 
-    const session = sessionsService.createSession({
+    const session = await sessionsService.createSession({
         userId: result.user.id,
         type: 'user',
         ip: req.ip,
@@ -578,18 +586,18 @@ app.post('/register', authLimiter, (req, res) => {
 });
 
 // Process Web User Login
-app.post('/login', authLimiter, (req, res) => {
+app.post('/login', authLimiter, async (req, res) => {
     const { login, password } = req.body;
     if (!login || !password) {
         return res.redirect('/?tab=login&error=' + encodeURIComponent('মোবাইল নম্বর/ইমেইল এবং পাসওয়ার্ড দিন।'));
     }
 
-    const result = usersService.authenticateUser(login, password);
+    const result = await usersService.authenticateUser(login, password);
     if (!result.success) {
         return res.redirect('/?tab=login&error=' + encodeURIComponent(result.error));
     }
 
-    const session = sessionsService.createSession({
+    const session = await sessionsService.createSession({
         userId: result.user.id,
         type: 'user',
         ip: req.ip,
@@ -601,23 +609,23 @@ app.post('/login', authLimiter, (req, res) => {
 });
 
 // User Logout
-app.get('/logout', (req, res) => {
+app.get('/logout', async (req, res) => {
     const token = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
-    if (token) sessionsService.deleteSession(token);
+    if (token) await sessionsService.deleteSession(token);
     res.clearCookie(USER_COOKIE_NAME, { signed: true, httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
     res.redirect('/');
 });
 
 // ---------------- 2. USER DASHBOARD (PROTECTED) ----------------
-app.get('/dashboard', requireUser, (req, res) => {
+app.get('/dashboard', requireUser, async (req, res) => {
     const user = req.user;
     const csrfToken = escapeHtml(req.userSession.csrfToken);
-    const dailySummary = finance.getDailySummary(user.id);
-    const monthlySummary = finance.getMonthlySummary(user.id);
-    const duesList = dues.getActiveDues(user.id);
-    const pendingProjects = clients.getPendingProjects(user.id);
-    const userReminders = storage.getRemindersByUser(user.id);
-    const syncCode = usersService.generateLinkCode(user.id);
+    const dailySummary = await finance.getDailySummary(user.id);
+    const monthlySummary = await finance.getMonthlySummary(user.id);
+    const duesList = await dues.getActiveDues(user.id);
+    const pendingProjects = await clients.getPendingProjects(user.id);
+    const userReminders = await storage.getRemindersByUser(user.id);
+    const syncCode = await usersService.generateLinkCode(user.id);
     const saved = req.query.saved === '1';
 
     const html = `<!DOCTYPE html>
@@ -966,47 +974,47 @@ app.get('/dashboard', requireUser, (req, res) => {
 });
 
 // User cancel reminder endpoint
-app.post('/dashboard/cancel-reminder', requireUser, requireCsrf('userSession'), (req, res) => {
+app.post('/dashboard/cancel-reminder', requireUser, requireCsrf('userSession'), async (req, res) => {
     const { reminderId } = req.body;
     if (reminderId) {
-        storage.cancelReminder(reminderId, req.user.id);
+        await storage.cancelReminder(reminderId, req.user.id);
     }
     res.redirect('/dashboard?saved=1');
 });
 
 // User personal settings update (e.g. Google Sheets webhook)
-app.post('/dashboard/settings', requireUser, requireCsrf('userSession'), (req, res) => {
+app.post('/dashboard/settings', requireUser, requireCsrf('userSession'), async (req, res) => {
     const { googleSheetsWebhookUrl } = req.body;
-    usersService.updateUserPlan(req.user.id, { googleSheetsWebhookUrl });
+    await usersService.updateUserPlan(req.user.id, { googleSheetsWebhookUrl });
     res.redirect('/dashboard?saved=1');
 });
 
 // Dedicated CSV Export for User
-app.get('/dashboard/export.csv', requireUser, (req, res) => {
-    const transactions = finance.getTransactions().filter(t => t.userId === req.user.id);
+app.get('/dashboard/export.csv', requireUser, async (req, res) => {
+    const transactions = await finance.getUserTransactions(req.user.id);
     return sendTransactionsCsv(res, transactions);
 });
 
 // Dedicated CSV Export for Admin (all users)
-app.get('/admin/export.csv', requireAdmin, (req, res) => {
-    const transactions = finance.getTransactions();
+app.get('/admin/export.csv', requireAdmin, async (req, res) => {
+    const transactions = await finance.getAllTransactionsAdmin();
     return sendTransactionsCsv(res, transactions);
 });
 
 // Legacy CSV Export endpoint (strictly signed session tokens only)
-app.get('/api/export/transactions.csv', (req, res) => {
+app.get('/api/export/transactions.csv', async (req, res) => {
     const adminToken = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
-    const adminSession = sessionsService.getSession(adminToken, 'admin');
+    const adminSession = await sessionsService.getSession(adminToken, 'admin');
     if (adminSession) {
-        return sendTransactionsCsv(res, finance.getTransactions());
+        return sendTransactionsCsv(res, await finance.getAllTransactionsAdmin());
     }
 
     const userToken = req.signedCookies && req.signedCookies[USER_COOKIE_NAME];
-    const userSession = sessionsService.getSession(userToken, 'user');
+    const userSession = await sessionsService.getSession(userToken, 'user');
     if (userSession) {
-        const user = usersService.getUserById(userSession.userId);
+        const user = await usersService.getUserById(userSession.userId);
         if (user && user.status !== 'suspended') {
-            return sendTransactionsCsv(res, finance.getTransactions().filter(t => t.userId === user.id));
+            return sendTransactionsCsv(res, await finance.getUserTransactions(user.id));
         }
     }
 
@@ -1016,9 +1024,9 @@ app.get('/api/export/transactions.csv', (req, res) => {
 // ---------------- 3. ADMIN PORTAL (SECURED WITH PASSWORD) ----------------
 
 // Admin Login Page
-app.get('/admin/login', (req, res) => {
+app.get('/admin/login', async (req, res) => {
     const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
-    if (sessionsService.getSession(token, 'admin')) {
+    if (await sessionsService.getSession(token, 'admin')) {
         return res.redirect('/admin');
     }
     const error = req.query.error ? escapeHtml(req.query.error) : '';
@@ -1085,10 +1093,10 @@ app.get('/admin/login', (req, res) => {
 });
 
 // Admin Login Action
-app.post('/admin/login', authLimiter, (req, res) => {
+app.post('/admin/login', authLimiter, async (req, res) => {
     const { username, password } = req.body;
-    if (usersService.authenticateAdmin(username, password)) {
-        const session = sessionsService.createSession({
+    if (await usersService.authenticateAdmin(username, password)) {
+        const session = await sessionsService.createSession({
             userId: 'admin',
             type: 'admin',
             ip: req.ip,
@@ -1102,9 +1110,9 @@ app.post('/admin/login', authLimiter, (req, res) => {
 });
 
 // Admin Logout
-app.get('/admin/logout', (req, res) => {
+app.get('/admin/logout', async (req, res) => {
     const token = req.signedCookies && req.signedCookies[ADMIN_COOKIE_NAME];
-    if (token) sessionsService.deleteSession(token);
+    if (token) await sessionsService.deleteSession(token);
     res.clearCookie(ADMIN_COOKIE_NAME, { signed: true, httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
     res.redirect('/admin/login');
 });
@@ -1117,9 +1125,11 @@ app.get('/admin/request-code', requireAdmin, async (req, res) => {
 });
 
 // Update user plan or status from Admin Panel
-app.post('/admin/user-update', requireAdmin, requireCsrf('adminSession'), (req, res) => {
+app.post('/admin/user-update', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const { userId, plan, status } = req.body;
-    usersService.updateUserPlan(userId, { plan, status });
+    if (userId) {
+        await usersService.updateUserPlan(userId, { plan, status });
+    }
     res.redirect('/admin');
 });
 
@@ -1137,27 +1147,26 @@ app.post('/admin/restore-session', requireAdmin, requireCsrf('adminSession'), (r
 
 // Sync all transactions to Google Sheet from Admin
 app.post('/admin/sync-sheets', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
-    const settings = usersService.getSettings();
+    const settings = await usersService.getSettings();
     const webhookUrl = settings.googleSheetsWebhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL;
     if (!webhookUrl) {
         return res.redirect('/admin?error=' + encodeURIComponent('Configure a Google Sheets Webhook URL first.'));
     }
 
-    const allUsers = usersService.getAllUsers();
+    const allUsers = await usersService.getAllUsersAdmin();
     const usersMap = {};
     for (const u of allUsers) usersMap[u.id] = u;
 
-    const storageFinance = require('./services/finance');
-    const transactions = storageFinance.getTransactions();
+    const transactions = await finance.getAllTransactionsAdmin();
 
     await sheetsService.syncBatchToSheet(transactions, usersMap, webhookUrl);
     res.redirect('/admin?saved=1');
 });
 
 // Update pricing settings & Google Sheets Webhook from Admin Panel
-app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), (req, res) => {
+app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const { proPrice, businessPrice, adminPassword, googleSheetsWebhookUrl } = req.body;
-    const settings = usersService.getSettings();
+    const settings = await usersService.getSettings();
     if (proPrice) settings.pricing.pro.price = parseInt(proPrice, 10);
     if (businessPrice) settings.pricing.business.price = parseInt(businessPrice, 10);
     if (googleSheetsWebhookUrl !== undefined) settings.googleSheetsWebhookUrl = googleSheetsWebhookUrl.trim();
@@ -1166,9 +1175,9 @@ app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), (r
         if (adminPassword.trim().length < usersService.MIN_PASSWORD_LENGTH) {
             return res.redirect('/admin?error=' + encodeURIComponent(`অ্যাডমিন পাসওয়ার্ড কমপক্ষে ${usersService.MIN_PASSWORD_LENGTH} অক্ষরের হতে হবে।`));
         }
-        usersService.updateSettings({ ...settings, adminPassword: adminPassword.trim() });
-        sessionsService.deleteUserSessions('admin');
-        const freshSession = sessionsService.createSession({
+        await usersService.updateSettings({ ...settings, adminPassword: adminPassword.trim() });
+        await sessionsService.deleteUserSessions('admin');
+        const freshSession = await sessionsService.createSession({
             userId: 'admin',
             type: 'admin',
             ip: req.ip,
@@ -1177,7 +1186,7 @@ app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), (r
         });
         res.cookie(ADMIN_COOKIE_NAME, freshSession.token, getCookieOptions(ADMIN_SESSION_MAX_AGE));
     } else {
-        usersService.updateSettings(settings);
+        await usersService.updateSettings(settings);
     }
     res.redirect('/admin?saved=1');
 });
@@ -1185,9 +1194,9 @@ app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), (r
 // Update MongoDB Database Settings
 app.post('/admin/database-settings', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
     const { mongoUri } = req.body;
-    const settings = usersService.getSettings();
+    const settings = await usersService.getSettings();
     settings.mongoUri = (mongoUri || '').trim();
-    usersService.updateSettings(settings);
+    await usersService.updateSettings(settings);
     process.env.MONGODB_URI = settings.mongoUri;
     await db.initDatabase();
     res.redirect('/admin?saved=1');
@@ -1223,10 +1232,10 @@ app.get('/admin/status-json', requireAdmin, (req, res) => {
 });
 
 // Main Admin Panel
-app.get('/admin', requireAdmin, (req, res) => {
+app.get('/admin', requireAdmin, async (req, res) => {
     const { isConnected, currentPairingCode, currentQRCodeDataUrl, lastPairingError, sessionBase64 } = getWhatsAppStatus();
-    const allUsers = usersService.getAllUsers();
-    const settings = usersService.getSettings();
+    const allUsers = await usersService.getAllUsersAdmin();
+    const settings = await usersService.getSettings();
     const saved = req.query.saved === '1';
     const error = req.query.error ? escapeHtml(req.query.error) : '';
     const adminCsrf = escapeHtml(req.adminSession.csrfToken);
