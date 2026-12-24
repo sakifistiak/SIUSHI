@@ -12,3 +12,7 @@ data
 npm-debug.log*
 whatsapp-qr.png
 bot_dp.jpg
+wa_sessions
+backups
+docs
+tests

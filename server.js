@@ -11,7 +11,9 @@ const clients = require('./services/clients');
 const storage = require('./storage');
 const sheetsService = require('./services/sheets');
 const db = require('./services/db');
-const { getWhatsAppStatus, requestNewPairingCode, getSessionBase64, restoreSessionFromBase64 } = require('./whatsapp');
+const waOwn = require('./services/waOwn');
+const { checkFeature } = require('./services/entitlements');
+const { getWhatsAppStatus, getMainNumber, requestNewPairingCode, restoreSessionFromBase64 } = require('./whatsapp');
 
 const SESSION_SECRET = process.env.SESSION_SECRET;
 if (!SESSION_SECRET || SESSION_SECRET.trim().length < 16) {
@@ -627,6 +629,13 @@ app.get('/dashboard', requireUser, async (req, res) => {
     const userReminders = await storage.getRemindersByUser(user.id);
     const syncCode = await usersService.generateLinkCode(user.id);
     const saved = req.query.saved === '1';
+    const waNumber = getMainNumber();
+    const tgUsername = (process.env.TELEGRAM_BOT_USERNAME || '').replace(/^@/, '');
+    const linkText = encodeURIComponent(`/link ${syncCode}`);
+    const botAddresses = [
+        waNumber && `<a href="https://wa.me/${waNumber}?text=${linkText}" target="_blank" rel="noopener" style="color:#93c5fd">WhatsApp: +${waNumber}</a>`,
+        tgUsername && `<a href="https://t.me/${escapeHtml(tgUsername)}" target="_blank" rel="noopener" style="color:#93c5fd">Telegram: @${escapeHtml(tgUsername)}</a>`
+    ].filter(Boolean).join(' &nbsp;|&nbsp; ');
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -740,6 +749,9 @@ app.get('/dashboard', requireUser, async (req, res) => {
             <span class="badge ${user.plan === 'business' ? 'badge-blue' : user.plan === 'pro' ? 'badge-blue' : 'badge-neutral'}">
                 Plan: ${escapeHtml(user.plan)}
             </span>
+            <a href="/dashboard/billing" class="btn btn-primary" style="font-size: 12px; padding: 6px 12px;">প্যাকেজ</a>
+            <a href="/dashboard/whatsapp" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">নিজের WhatsApp</a>
+            <a href="/dashboard/vault" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">ভল্ট</a>
             <span style="font-size: 13px; color: var(--text-muted);">
                 User: <b style="color: var(--text);">${escapeHtml(user.name)}</b>
             </span>
@@ -753,12 +765,14 @@ app.get('/dashboard', requireUser, async (req, res) => {
     <div class="app-container">
         ${saved ? `<div class="alert alert-success">Your personal configuration settings have been updated.</div>` : ''}
 
+        ${req.query.error ? `<div class="alert alert-error">${escapeHtml(req.query.error)}</div>` : ''}
+
         <!-- Messaging Gateway Sync Banner -->
         <div class="sync-banner">
             <div>
                 <div style="font-size: 15px; font-weight: 600; margin-bottom: 4px;">Messaging Gateway Sync Token</div>
                 <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 10px;">
-                    Send the command <code style="color: #93c5fd; background: var(--bg); padding: 2px 6px; border-radius: 4px;">/link ${syncCode}</code> to the bot from your WhatsApp or Telegram.
+                    Send the command <code style="color: #93c5fd; background: var(--bg); padding: 2px 6px; border-radius: 4px;">/link ${syncCode}</code> to the bot from your WhatsApp or Telegram.${botAddresses ? `<br>${botAddresses}` : ''}
                 </div>
                 <div style="display: flex; gap: 10px; font-size: 12px;">
                     <span class="badge ${user.whatsappJid ? 'badge-green' : 'badge-neutral'}">
@@ -984,13 +998,24 @@ app.post('/dashboard/cancel-reminder', requireUser, requireCsrf('userSession'), 
 
 // User personal settings update (e.g. Google Sheets webhook)
 app.post('/dashboard/settings', requireUser, requireCsrf('userSession'), async (req, res) => {
-    const { googleSheetsWebhookUrl } = req.body;
+    const googleSheetsWebhookUrl = String(req.body.googleSheetsWebhookUrl || '').trim();
+    if (googleSheetsWebhookUrl) {
+        if (!(await checkFeature(req.user, 'sheetsSync')).ok) {
+            return res.redirect('/dashboard/billing?error=' + encodeURIComponent('Google Sheets সিঙ্ক আপনার প্যাকেজে নেই।'));
+        }
+        if (!sheetsService.isValidWebhookUrl(googleSheetsWebhookUrl)) {
+            return res.redirect('/dashboard?error=' + encodeURIComponent('লিংকটি https://script.google.com/ দিয়ে শুরু হতে হবে।'));
+        }
+    }
     await usersService.updateUserPlan(req.user.id, { googleSheetsWebhookUrl });
     res.redirect('/dashboard?saved=1');
 });
 
 // Dedicated CSV Export for User
 app.get('/dashboard/export.csv', requireUser, async (req, res) => {
+    if (!(await checkFeature(req.user, 'csvExport')).ok) {
+        return res.redirect('/dashboard/billing?error=' + encodeURIComponent('CSV এক্সপোর্ট আপনার প্যাকেজে নেই।'));
+    }
     const transactions = await finance.getUserTransactions(req.user.id);
     return sendTransactionsCsv(res, transactions);
 });
@@ -1013,7 +1038,7 @@ app.get('/api/export/transactions.csv', async (req, res) => {
     const userSession = await sessionsService.getSession(userToken, 'user');
     if (userSession) {
         const user = await usersService.getUserById(userSession.userId);
-        if (user && user.status !== 'suspended') {
+        if (user && user.status !== 'suspended' && (await checkFeature(user, 'csvExport')).ok) {
             return sendTransactionsCsv(res, await finance.getUserTransactions(user.id));
         }
     }
@@ -1126,9 +1151,11 @@ app.get('/admin/request-code', requireAdmin, async (req, res) => {
 
 // Update user plan or status from Admin Panel
 app.post('/admin/user-update', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
-    const { userId, plan, status } = req.body;
-    if (userId) {
-        await usersService.updateUserPlan(userId, { plan, status });
+    // Plans are switched only through billing.activatePlan (see /admin/billing)
+    const { userId, status } = req.body;
+    if (userId && ['active', 'suspended'].includes(status)) {
+        await usersService.updateUserPlan(userId, { status });
+        await waOwn.sync(userId);
     }
     res.redirect('/admin');
 });
@@ -1165,10 +1192,8 @@ app.post('/admin/sync-sheets', requireAdmin, requireCsrf('adminSession'), async 
 
 // Update pricing settings & Google Sheets Webhook from Admin Panel
 app.post('/admin/settings-update', requireAdmin, requireCsrf('adminSession'), async (req, res) => {
-    const { proPrice, businessPrice, adminPassword, googleSheetsWebhookUrl } = req.body;
+    const { adminPassword, googleSheetsWebhookUrl } = req.body;
     const settings = await usersService.getSettings();
-    if (proPrice) settings.pricing.pro.price = parseInt(proPrice, 10);
-    if (businessPrice) settings.pricing.business.price = parseInt(businessPrice, 10);
     if (googleSheetsWebhookUrl !== undefined) settings.googleSheetsWebhookUrl = googleSheetsWebhookUrl.trim();
 
     if (adminPassword && adminPassword.trim().length > 0) {
@@ -1338,6 +1363,8 @@ app.get('/admin', requireAdmin, async (req, res) => {
             <span class="badge badge-amber" style="font-size: 10px;">ADMIN CONSOLE</span>
         </div>
         <div style="display: flex; align-items: center; gap: 14px;">
+            <a href="/admin/billing" class="btn btn-primary" style="font-size: 12px; padding: 6px 12px;">ইউজার ও বিলিং</a>
+            <a href="/admin/plans" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">প্ল্যান সেটিং</a>
             <a href="/admin/export.csv" class="btn btn-secondary" style="font-size: 12px; padding: 6px 12px;">
                 ${ICONS.download}
                 Export Master CSV
@@ -1397,13 +1424,13 @@ app.get('/admin', requireAdmin, async (req, res) => {
                     </div>
                 `}
 
-                <!-- Session Persistence & Token (Fix Logout across Render Deployments) -->
+                <!-- Session Persistence & Token  -->
                 <div style="border-top: 1px solid var(--border-subtle); padding-top: 18px; margin-top: 20px;">
                     <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); margin-bottom: 6px;">
-                        Session Persistence Token (Prevent Logout on Deploy)
+                        Session Token (Move To Another Server)
                     </div>
                     <p style="font-size: 12px; color: var(--text-subtle); margin-bottom: 12px; line-height: 1.45;">
-                        Render disks are ephemeral. Copy this token and add it to your <b>Render Environment Variables</b> as <code>WA_SESSION_DATA</code>. Once set, WhatsApp will <b>never</b> log out on code pushes!
+                        On the VPS the login is saved on disk automatically. Use this token only to move the login to another server. Keep it secret: it gives full access to the WhatsApp account.
                     </p>
                     
                     ${sessionBase64 ? `
@@ -1441,16 +1468,6 @@ app.get('/admin', requireAdmin, async (req, res) => {
                         <span style="font-size: 11px; color: var(--text-subtle);">All user transactions will mirror to this master spreadsheet in real-time.</span>
                     </div>
 
-                    <div style="margin-bottom: 14px;">
-                        <label class="form-label">Pro Tier Rate (BDT / Month)</label>
-                        <input type="number" name="proPrice" class="form-input" value="${settings.pricing.pro?.price || 299}" required>
-                    </div>
-
-                    <div style="margin-bottom: 14px;">
-                        <label class="form-label">Business Tier Rate (BDT / Month)</label>
-                        <input type="number" name="businessPrice" class="form-input" value="${settings.pricing.business?.price || 799}" required>
-                    </div>
-
                     <div style="margin-bottom: 18px;">
                         <label class="form-label">Update Master Admin Password</label>
                         <input type="password" name="adminPassword" class="form-input" placeholder="Leave empty to retain existing secret">
@@ -1474,26 +1491,22 @@ app.get('/admin', requireAdmin, async (req, res) => {
                 <span class="panel-title">Cloud Database & Storage Persistence</span>
                 <span class="badge ${db.isMongoConnected() ? 'badge-green' : 'badge-amber'}">
                     <span class="status-dot ${db.isMongoConnected() ? 'status-dot-green' : 'status-dot-amber'}"></span>
-                    ${db.isMongoConnected() ? 'MongoDB Atlas Active (Permanent Storage)' : 'Ephemeral Local Files (Render Reset on Deploy)'}
+                    ${db.isMongoConnected() ? 'MongoDB Active (Permanent Storage)' : 'Local Files (Development Only)'}
                 </span>
             </div>
-            <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px; line-height: 1.5;">
-                Render cloud instances use ephemeral containers that wipe local JSON files on every new code deploy. To ensure your users, accounts, transactions, and reminders are stored <b>permanently and never lost</b>, connect a free MongoDB Atlas cluster.
-            </p>
-
-            <form action="/admin/database-settings" method="POST" style="margin-bottom: 20px;">
+            ${db.isMongoConnected() ? '' : `            <form action="/admin/database-settings" method="POST" style="margin-bottom: 20px;">
                 <input type="hidden" name="_csrf" value="${adminCsrf}">
                 <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
                     <div style="flex: 1; min-width: 320px;">
-                        <label class="form-label">MongoDB Atlas Connection URI</label>
+                        <label class="form-label">MongoDB Connection URI</label>
                         <input type="text" name="mongoUri" class="form-input" value="${escapeHtml(settings.mongoUri || '')}" placeholder="mongodb+srv://username:password@cluster.mongodb.net/siusho?retryWrites=true&w=majority">
-                        <span style="font-size: 11px; color: var(--text-subtle);">You can also set MONGODB_URI in Render Environment Variables.</span>
+                        <span style="font-size: 11px; color: var(--text-subtle);">You can also set MONGODB_URI in the .env file.</span>
                     </div>
                     <button type="submit" class="btn btn-primary" style="padding: 10px 18px;">
                         Connect & Migrate Data
                     </button>
                 </div>
-            </form>
+            </form>`}
 
             <div style="border-top: 1px solid var(--border-subtle); padding-top: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
                 <div>
@@ -1548,11 +1561,7 @@ app.get('/admin', requireAdmin, async (req, res) => {
                                     <form action="/admin/user-update" method="POST" style="display: inline;">
                                         <input type="hidden" name="_csrf" value="${adminCsrf}">
                                         <input type="hidden" name="userId" value="${escapeHtml(u.id)}">
-                                        <select name="plan" class="select-input" onchange="this.form.submit()">
-                                            <option value="free" ${u.plan === 'free' ? 'selected' : ''}>Free Tier</option>
-                                            <option value="pro" ${u.plan === 'pro' ? 'selected' : ''}>Pro Tier</option>
-                                            <option value="business" ${u.plan === 'business' ? 'selected' : ''}>Business Tier</option>
-                                        </select>
+                                        <a href="/admin/billing?q=${encodeURIComponent(u.id)}" class="badge badge-blue">${escapeHtml(u.plan)}</a>
                                 </td>
                                 <td>
                                         <select name="status" class="select-input" onchange="this.form.submit()">
@@ -1595,5 +1604,7 @@ app.get('/admin', requireAdmin, async (req, res) => {
 </html>`;
     res.send(html);
 });
+
+require('./routes/billing')(app, { BASE_STYLES, escapeHtml, requireUser, requireAdmin, requireCsrf });
 
 module.exports = app;

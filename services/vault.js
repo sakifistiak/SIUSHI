@@ -1,12 +1,12 @@
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const db = require('./db');
 
 const COLLECTION = 'vault';
 const VAULT_DIR = path.join(__dirname, '..', 'vault_files');
 
-// NOTE (Phase 2.3): Local disk storage in vault_files/ is ephemeral on Render.
-// Future phase should migrate binary blobs to Cloudflare R2 / S3.
+// Files live on the VPS disk (a Docker volume), so they survive restarts and redeploys.
 
 function ensureVaultDir() {
     if (!fs.existsSync(VAULT_DIR)) {
@@ -23,7 +23,7 @@ async function saveAttachment(userId, { buffer, originalName, caption, mimeType 
     ensureVaultDir();
 
     const safeName = (originalName || 'file_' + Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const storedFileName = `${Date.now()}_${safeName}`;
+    const storedFileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName.slice(-100)}`;
     const storedPath = path.join(VAULT_DIR, storedFileName);
 
     fs.writeFileSync(storedPath, buffer);
@@ -51,6 +51,19 @@ async function getAttachmentById(userId, id) {
     const file = await db.findOne(COLLECTION, { id, userId, status: 'active' });
     if (!file || file.userId !== userId) return null;
     return file;
+}
+
+async function deleteAttachment(userId, id) {
+    const file = await getAttachmentById(userId, id);
+    if (!file) return false;
+    await db.deleteOne(COLLECTION, { id, userId });
+    await fs.promises.unlink(file.storedPath).catch(() => {});
+    return true;
+}
+
+async function getFiles(userId) {
+    assertUserId(userId);
+    return db.findMany(COLLECTION, { userId, status: 'active' }, { sort: { createdAt: -1 } });
 }
 
 async function searchAttachment(userId, query) {
@@ -103,6 +116,8 @@ async function listVaultFiles(userId) {
 module.exports = {
     saveAttachment,
     getAttachmentById,
+    deleteAttachment,
+    getFiles,
     searchAttachment,
     listVaultFiles
 };

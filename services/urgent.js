@@ -43,6 +43,21 @@ async function confirmUrgentTask(userId, query) {
     return { ...target, status: 'confirmed', confirmedAt };
 }
 
+async function closeTaskById(userId, id) {
+    assertUserId(userId);
+    const res = await db.updateOne(COLLECTION, { id, userId, status: 'active' }, { $set: { status: 'confirmed', confirmedAt: new Date().toISOString() } });
+    return res.matchedCount > 0;
+}
+
+async function snoozeTaskById(userId, id, minutes) {
+    assertUserId(userId);
+    const task = await db.findOne(COLLECTION, { id, userId, status: 'active' });
+    if (!task) return null;
+    const nextAlertISO = new Date(Date.now() + minutes * 60 * 1000).toISOString();
+    await db.updateOne(COLLECTION, { id, userId }, { $set: { nextAlertISO } });
+    return { ...task, nextAlertISO };
+}
+
 /**
  * Scheduler-only (system-wide): find active urgent tasks due right now and advance nextAlertISO
  */
@@ -75,6 +90,8 @@ async function getActiveTasks(userId) {
 module.exports = {
     addUrgentTask,
     confirmUrgentTask,
+    closeTaskById,
+    snoozeTaskById,
     getDueTasksAdmin,
     getActiveTasks
 };

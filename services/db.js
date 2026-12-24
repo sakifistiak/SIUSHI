@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { MongoClient } = require('mongodb');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -11,7 +11,7 @@ let mongoClient = null;
 let mongoDb = null;
 let isConnectedToMongo = false;
 
-const COLLECTIONS = ['users', 'linkCodes', 'sessions', 'finance', 'dues', 'clients', 'urgent', 'vault', 'reminders', 'settings', 'wa_session'];
+const COLLECTIONS = ['users', 'linkCodes', 'sessions', 'finance', 'dues', 'clients', 'urgent', 'vault', 'reminders', 'settings', 'wa_session', 'usage', 'payments'];
 
 // Standard Dhaka Timezone Date Helpers
 function getDhakaDateString(d = new Date()) {
@@ -30,7 +30,7 @@ function bengaliToEnglishDigits(str) {
 
 function getLocalFilePath(collectionName) {
     if (collectionName === 'reminders') {
-        return path.join(__dirname, '..', 'data.json');
+        return process.env.DATA_DIR ? path.join(DATA_DIR, 'data.json') : path.join(__dirname, '..', 'data.json');
     }
     return path.join(DATA_DIR, `${collectionName}.json`);
 }
@@ -197,35 +197,40 @@ function stripId(doc) {
  */
 async function ensureIndexes() {
     if (!isConnectedToMongo || !mongoDb) return;
-    try {
-        await Promise.all([
-            // users
-            mongoDb.collection('users').createIndex({ email: 1 }, { unique: true, sparse: true }),
-            mongoDb.collection('users').createIndex({ phone: 1 }, { unique: true, sparse: true }),
-            mongoDb.collection('users').createIndex({ telegramChatId: 1 }, { sparse: true }),
-            mongoDb.collection('users').createIndex({ whatsappJid: 1 }, { sparse: true }),
-            // finance
-            mongoDb.collection('finance').createIndex({ userId: 1, date: 1 }),
-            mongoDb.collection('finance').createIndex({ userId: 1, createdAt: -1 }),
-            // dues, clients, urgent, vault
-            mongoDb.collection('dues').createIndex({ userId: 1, status: 1 }),
-            mongoDb.collection('clients').createIndex({ userId: 1, status: 1 }),
-            mongoDb.collection('urgent').createIndex({ userId: 1, status: 1 }),
-            mongoDb.collection('vault').createIndex({ userId: 1, status: 1 }),
-            // reminders
-            mongoDb.collection('reminders').createIndex({ userId: 1, completed: 1 }),
-            mongoDb.collection('reminders').createIndex({ completed: 1, targetDate: 1 }),
-            // sessions
-            mongoDb.collection('sessions').createIndex({ token: 1 }, { unique: true }),
-            mongoDb.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
-            // linkCodes
-            mongoDb.collection('linkCodes').createIndex({ code: 1 }, { unique: true }),
-            mongoDb.collection('linkCodes').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
-        ]);
-        console.log('[Database] All MongoDB indexes ensured successfully.');
-    } catch (err) {
-        console.warn('[Database] Index creation warning:', err.message);
+    const indexes = [
+        ['users', { id: 1 }, { unique: true }],
+        ['users', { email: 1 }, { unique: true, sparse: true }],
+        ['users', { phone: 1 }, { unique: true, sparse: true }],
+        ['users', { telegramChatId: 1 }, { sparse: true }],
+        ['users', { whatsappJid: 1 }, { sparse: true }],
+        ['users', { whatsappLid: 1 }, { sparse: true }],
+        ['users', { whatsappPhone: 1 }, { sparse: true }],
+        ['finance', { userId: 1, date: 1 }],
+        ['finance', { userId: 1, month: 1 }],
+        ['finance', { userId: 1, createdAt: -1 }],
+        ['dues', { userId: 1, status: 1 }],
+        ['clients', { userId: 1, status: 1 }],
+        ['urgent', { userId: 1, status: 1 }],
+        ['vault', { userId: 1, status: 1 }],
+        ['reminders', { userId: 1, completed: 1 }],
+        ['reminders', { completed: 1, targetDate: 1 }],
+        ['sessions', { token: 1 }, { unique: true }],
+        ['sessions', { expiresAt: 1 }, { expireAfterSeconds: 0 }],
+        ['linkCodes', { code: 1 }, { unique: true }],
+        ['linkCodes', { expiresAt: 1 }, { expireAfterSeconds: 0 }],
+        ['usage', { userId: 1, month: 1 }, { unique: true }],
+        ['payments', { reference: 1 }, { unique: true, sparse: true }],
+        ['payments', { userId: 1, createdAt: -1 }]
+    ];
+    // One by one, so a single failing index does not hide the rest
+    for (const [col, keys, options] of indexes) {
+        try {
+            await mongoDb.collection(col).createIndex(keys, options || {});
+        } catch (err) {
+            console.warn(`[Database] Index warning on ${col} ${JSON.stringify(keys)}:`, err.message);
+        }
     }
+    console.log('[Database] MongoDB indexes checked.');
 }
 
 /**
@@ -337,6 +342,21 @@ async function updateOne(col, filter, update, opts = {}) {
     return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
 }
 
+async function updateMany(col, filter, update) {
+    if (isConnectedToMongo && mongoDb) {
+        const res = await mongoDb.collection(col).updateMany(filter, update);
+        return { matchedCount: res.matchedCount, modifiedCount: res.modifiedCount };
+    }
+    let matchedCount = 0;
+    const items = readLocalArray(col).map(d => {
+        if (!matchesFilter(d, filter)) return d;
+        matchedCount++;
+        return applyUpdate(d, update);
+    });
+    if (matchedCount > 0) writeLocalArray(col, items);
+    return { matchedCount, modifiedCount: matchedCount };
+}
+
 async function deleteOne(col, filter) {
     if (isConnectedToMongo && mongoDb) {
         const res = await mongoDb.collection(col).deleteOne(filter);
@@ -375,11 +395,11 @@ async function countDocuments(col, filter = {}) {
  * Full Snapshot Export for 1-Click Backup
  */
 async function exportFullSnapshot() {
-    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders'];
+    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders', 'usage', 'payments'];
     const snapshot = {
         exportedAt: new Date().toISOString(),
         version: '3.0.0',
-        databaseEngine: isConnectedToMongo ? 'MongoDB Atlas' : 'Local JSON (dev fallback)'
+        databaseEngine: isConnectedToMongo ? 'MongoDB' : 'Local JSON (dev fallback)'
     };
 
     for (const col of backupCols) {
@@ -402,7 +422,7 @@ async function restoreFullSnapshot(snapshot) {
         return { success: false, error: 'Invalid snapshot data structure.' };
     }
 
-    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders'];
+    const backupCols = ['users', 'finance', 'dues', 'clients', 'urgent', 'vault', 'settings', 'reminders', 'usage', 'payments'];
     let restoredCount = 0;
 
     for (const col of backupCols) {
@@ -435,10 +455,12 @@ module.exports = {
     initDatabase,
     ensureIndexes,
     waitForDatabase: () => initPromise,
+    close: async () => { if (mongoClient) await mongoClient.close(); },
     insertOne,
     findMany,
     findOne,
     updateOne,
+    updateMany,
     deleteOne,
     deleteMany,
     countDocuments,
@@ -450,7 +472,7 @@ module.exports = {
     isMongoConnected: () => isConnectedToMongo,
     getDatabaseInfo: () => ({
         connected: isConnectedToMongo,
-        type: isConnectedToMongo ? 'MongoDB Atlas (Persistent Cloud)' : 'Local File Storage (Dev Fallback)',
+        type: isConnectedToMongo ? 'MongoDB' : 'Local File Storage (Dev Fallback)',
         name: isConnectedToMongo ? mongoDb?.databaseName : 'Local'
     })
 };

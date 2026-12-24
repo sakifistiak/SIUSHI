@@ -181,6 +181,13 @@ async function getReminderById(userId, id) {
     return db.findOne(REMINDERS_COL, { id, userId });
 }
 
+/**
+ * Scheduler-only: the current state of a reminder when its alarm fires
+ */
+async function getReminderByIdAdmin(id) {
+    return db.findOne(REMINDERS_COL, { id });
+}
+
 async function getLastReminderByUser(userId) {
     assertUserId(userId);
     return db.findOne(REMINDERS_COL, { userId }, { sort: { createdAt: -1 } });
@@ -217,6 +224,7 @@ module.exports = {
     getPendingRemindersAdmin,
     getRemindersByUser,
     getReminderById,
+    getReminderByIdAdmin,
     getLastReminderByUser,
     markReminderDone,
     cancelReminder

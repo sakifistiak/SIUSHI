@@ -8,3 +8,5 @@ whatsapp-qr.png
 npm-debug.log*
 data.json
 data/*.json
+wa_sessions/
+backups/

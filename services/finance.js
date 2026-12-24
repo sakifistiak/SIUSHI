@@ -54,7 +54,9 @@ async function addTransaction(userId, { type, amount, category, note }) {
         const usersService = require('./users');
         const user = await usersService.getUserById(userId);
         const settings = await usersService.getSettings();
-        const webhookUrl = (user && user.googleSheetsWebhookUrl) || settings.googleSheetsWebhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL;
+        const { checkFeature } = require('./entitlements');
+        const ownUrl = user?.googleSheetsWebhookUrl && (await checkFeature(user, 'sheetsSync')).ok ? user.googleSheetsWebhookUrl : null;
+        const webhookUrl = ownUrl || settings.googleSheetsWebhookUrl || process.env.GOOGLE_SHEETS_WEBHOOK_URL;
         if (webhookUrl) {
             sheetsService.syncTransactionToSheet(item, user, webhookUrl).catch(e => {
                 console.warn('[Sheets Sync Background]:', e.message);

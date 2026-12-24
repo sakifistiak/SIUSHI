@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('./db');
+const { withLock } = require('./lock');
 
 const USERS_COL = 'users';
 const LINK_CODES_COL = 'linkCodes';
@@ -131,7 +132,11 @@ async function registerWebUser({ name, email, phone, password }) {
     }
     if (cleanPhone) {
         const existingPhone = await db.findOne(USERS_COL, { phone: cleanPhone });
-        if (existingPhone) {
+        if (existingPhone && !existingPhone.passwordHash) {
+            // An old bot-created account: it is recognised by its WhatsApp ID, so the login phone can be released.
+            // Its data joins this account when the owner sends the /link code from that WhatsApp.
+            await db.updateOne(USERS_COL, { id: existingPhone.id }, { $unset: { phone: '' } });
+        } else if (existingPhone) {
             return { success: false, error: 'এই মোবাইল নম্বর দিয়ে ইতোমধ্যে একটি অ্যাকাউন্ট রয়েছে।' };
         }
     }
@@ -142,10 +147,9 @@ async function registerWebUser({ name, email, phone, password }) {
         email: cleanEmail || undefined,
         phone: cleanPhone || undefined,
         passwordHash: hashPassword(password),
-        telegramChatId: undefined,
-        whatsappJid: cleanPhone ? `${cleanPhone}@s.whatsapp.net` : undefined,
-        whatsappLid: undefined,
-        whatsappPhone: cleanPhone || undefined,
+        // The phone typed here is not proven to belong to this person, so WhatsApp is linked only
+        // when a /link code arrives from that WhatsApp. Otherwise anyone could register someone
+        // else's number and read their data.
         plan: 'free',
         status: 'active',
         planExpiresAt: null,
@@ -248,14 +252,30 @@ async function deleteUser(userId) {
     return user;
 }
 
-async function getOrCreateUser({ platform, id, name, phoneJid }) {
+const jidDigits = jid => String(jid || '').split('@')[0].split(':')[0];
+const newUserId = () => 'usr_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
+
+function whatsappFilter(strId, phoneJid) {
+    const orClauses = [{ whatsappJid: strId }, { whatsappLid: strId }];
+    const phone = strId.endsWith('@s.whatsapp.net') ? jidDigits(strId) : jidDigits(phoneJid);
+    if (phone) orClauses.push({ whatsappPhone: phone });
+    return { phone, filter: { $or: orClauses } };
+}
+
+/** `phoneJid` is the phone-number address WhatsApp gives alongside a hidden @lid address */
+async function getOrCreateUser(input) {
+    // Two quick first messages must not create two accounts
+    return withLock(`identity:${input.platform}:${input.id}`, () => findOrCreate(input));
+}
+
+async function findOrCreate({ platform, id, name, phoneJid }) {
     const strId = String(id);
 
     if (platform === 'telegram') {
         let user = await db.findOne(USERS_COL, { telegramChatId: strId });
         if (!user) {
             user = {
-                id: 'usr_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+                id: newUserId(),
                 name: name || 'Telegram User',
                 passwordHash: '',
                 telegramChatId: strId,
@@ -265,8 +285,8 @@ async function getOrCreateUser({ platform, id, name, phoneJid }) {
                 createdAt: new Date().toISOString()
             };
             await db.insertOne(USERS_COL, user);
-            console.log(`👤 [New User Registered - Telegram] ID: ${user.id} | Telegram: ${strId}`);
-        } else if (name && user.name !== name && !user.email) {
+            console.log(`👤 [New User - Telegram] ${user.id}`);
+        } else if (name && user.name !== name && !user.passwordHash) {
             await db.updateOne(USERS_COL, { id: user.id }, { $set: { name } });
             user.name = name;
         }
@@ -274,48 +294,31 @@ async function getOrCreateUser({ platform, id, name, phoneJid }) {
     }
 
     if (platform === 'whatsapp') {
-        const cleanFrom = strId.split('@')[0].split(':')[0];
-        const cleanPhone = phoneJid ? phoneJid.split('@')[0].split(':')[0] : cleanFrom;
-
-        const orClauses = [
-            { whatsappJid: strId },
-            { whatsappLid: strId }
-        ];
-        if (cleanPhone) {
-            orClauses.push({ whatsappPhone: cleanPhone });
-            orClauses.push({ phone: cleanPhone });
-        }
-
-        let user = await db.findOne(USERS_COL, { $or: orClauses });
+        const { phone, filter } = whatsappFilter(strId, phoneJid);
+        let user = await db.findOne(USERS_COL, filter);
         if (!user) {
             user = {
-                id: 'usr_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-                name: name || (cleanPhone.startsWith('880') ? '0' + cleanPhone.slice(2) : cleanPhone),
-                phone: cleanPhone || undefined,
+                id: newUserId(),
+                name: name || (phone ? (phone.startsWith('880') ? '0' + phone.slice(3) : phone) : 'WhatsApp User'),
                 passwordHash: '',
-                whatsappJid: strId.includes('@s.whatsapp.net') ? strId : (phoneJid || strId),
-                whatsappLid: strId.includes('@lid') ? strId : undefined,
-                whatsappPhone: cleanPhone || undefined,
+                whatsappJid: phone ? `${phone}@s.whatsapp.net` : strId,
                 plan: 'free',
                 status: 'active',
                 planExpiresAt: null,
                 createdAt: new Date().toISOString()
             };
-            Object.keys(user).forEach(k => user[k] === undefined && delete user[k]);
+            if (strId.endsWith('@lid')) user.whatsappLid = strId;
+            if (phone) user.whatsappPhone = phone;
             await db.insertOne(USERS_COL, user);
-            console.log(`👤 [New User Registered - WhatsApp] ID: ${user.id} | WhatsApp: ${strId} (${cleanPhone})`);
+            console.log(`👤 [New User - WhatsApp] ${user.id}`);
         } else {
             const updates = {};
-            if (strId.includes('@lid') && user.whatsappLid !== strId) {
-                updates.whatsappLid = strId;
-                user.whatsappLid = strId;
-            }
-            if (strId.includes('@s.whatsapp.net') && user.whatsappJid !== strId) {
-                updates.whatsappJid = strId;
-                user.whatsappJid = strId;
-            }
+            if (strId.endsWith('@lid') && user.whatsappLid !== strId) updates.whatsappLid = strId;
+            if (phone && user.whatsappJid !== `${phone}@s.whatsapp.net`) updates.whatsappJid = `${phone}@s.whatsapp.net`;
+            if (phone && user.whatsappPhone !== phone) updates.whatsappPhone = phone;
             if (Object.keys(updates).length > 0) {
                 await db.updateOne(USERS_COL, { id: user.id }, { $set: updates });
+                Object.assign(user, updates);
             }
         }
         return user;
@@ -338,59 +341,105 @@ async function getAllUsersAdmin() {
 
 async function generateLinkCode(userId) {
     if (!userId) throw new Error('userId required');
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const doc = {
-        code,
-        userId,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000) // BSON Date for TTL index
-    };
-    await db.insertOne(LINK_CODES_COL, doc);
-    return code;
+    // Reuse a code that still has time left, so reloading the dashboard does not pile up valid codes
+    const existing = await db.findOne(LINK_CODES_COL, { userId }, { sort: { createdAt: -1 } });
+    if (existing && new Date(existing.expiresAt).getTime() > Date.now() + 5 * 60 * 1000) return existing.code;
+
+    for (let attempt = 0; ; attempt++) {
+        const code = crypto.randomInt(100000, 1000000).toString();
+        try {
+            await db.insertOne(LINK_CODES_COL, {
+                code,
+                userId,
+                createdAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 15 * 60 * 1000) // BSON Date for TTL index
+            });
+            return code;
+        } catch (err) {
+            if (err.code !== 11000 || attempt >= 5) throw err; // code already taken: try another
+        }
+    }
 }
 
-async function linkAccountWithCode(code, platform, id, phoneJid) {
-    const cleanCode = (code || '').trim();
+const USER_DATA_COLS = ['finance', 'dues', 'clients', 'urgent', 'vault', 'reminders', 'payments'];
+
+/** Moves everything from a bot-created account into the target account, then removes the empty one */
+async function mergeBotAccount(source, target) {
+    for (const col of USER_DATA_COLS) {
+        await db.updateMany(col, { userId: source.id }, { $set: { userId: target.id } });
+    }
+    for (const u of await db.findMany('usage', { userId: source.id })) {
+        await db.updateOne('usage', { userId: target.id, month: u.month }, { $inc: { aiMessages: u.aiMessages || 0 } }, { upsert: true });
+    }
+    await db.deleteMany('usage', { userId: source.id });
+
+    const updates = {};
+    for (const field of ['telegramChatId', 'whatsappJid', 'whatsappLid', 'whatsappPhone', 'googleSheetsWebhookUrl']) {
+        if (source[field] && !target[field]) updates[field] = source[field];
+    }
+    // Keep a paid plan the bot account may have had
+    if (target.plan === 'free' && source.plan && source.plan !== 'free') {
+        updates.plan = source.plan;
+        updates.planExpiresAt = source.planExpiresAt || null;
+    }
+    await db.deleteOne(USERS_COL, { id: source.id });
+    if (Object.keys(updates).length > 0) {
+        await db.updateOne(USERS_COL, { id: target.id }, { $set: updates });
+        Object.assign(target, updates);
+    }
+}
+
+/** Links a chat to the account that generated the code. `expectedUserId` limits which account may be linked. */
+async function linkAccountWithCode(code, platform, id, phoneJid, expectedUserId = null) {
+    const cleanCode = db.bengaliToEnglishDigits((code || '').trim());
     const entry = await db.findOne(LINK_CODES_COL, { code: cleanCode });
 
-    if (!entry) {
-        return { success: false, message: 'সিঙ্ক কোডটি সঠিক নয় বা এটি আগে ব্যবহার করা হয়েছে।' };
+    if (!entry || (expectedUserId && entry.userId !== expectedUserId)) {
+        return { success: false, message: 'সিঙ্ক কোডটি সঠিক নয় বা এটি আগে ব্যবহার করা হয়েছে।' };
     }
     if (!entry.expiresAt || Date.now() > new Date(entry.expiresAt).getTime()) {
         await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
-        return { success: false, message: 'সিঙ্ক কোডের মেয়াদ শেষ হয়ে গেছে। নতুন কোড জেনারেট করে চেষ্টা করুন।' };
+        return { success: false, message: 'সিঙ্ক কোডের মেয়াদ শেষ হয়ে গেছে। নতুন কোড জেনারেট করে চেষ্টা করুন।' };
     }
 
-    const targetUser = await getUserById(entry.userId);
-    if (!targetUser) {
+    const target = await getUserById(entry.userId);
+    if (!target) {
         await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
-        return { success: false, message: 'মূল অ্যাকাউন্টটি পাওয়া যায়নি।' };
+        return { success: false, message: 'মূল অ্যাকাউন্টটি পাওয়া যায়নি।' };
     }
 
     const strId = String(id);
+    let identityFilter, updates, identityFields, identity;
     if (platform === 'telegram') {
-        await db.deleteMany(USERS_COL, { telegramChatId: strId, id: { $ne: targetUser.id } });
-        await db.updateOne(USERS_COL, { id: targetUser.id }, { $set: { telegramChatId: strId } });
-        targetUser.telegramChatId = strId;
-    } else if (platform === 'whatsapp') {
-        const cleanFrom = strId.split('@')[0].split(':')[0];
-        const cleanPhone = phoneJid ? phoneJid.split('@')[0].split(':')[0] : cleanFrom;
-        await db.deleteMany(USERS_COL, {
-            id: { $ne: targetUser.id },
-            $or: [{ whatsappJid: strId }, { whatsappPhone: cleanPhone }]
-        });
-        const updates = {
-            whatsappJid: strId.includes('@s.whatsapp.net') ? strId : (phoneJid || strId),
-            whatsappPhone: cleanPhone
-        };
-        if (strId.includes('@lid')) updates.whatsappLid = strId;
-        await db.updateOne(USERS_COL, { id: targetUser.id }, { $set: updates });
-        Object.assign(targetUser, updates);
+        identityFilter = { telegramChatId: strId };
+        identityFields = ['telegramChatId'];
+        updates = { telegramChatId: strId };
+        identity = `tg_${strId}`;
+    } else {
+        const { phone, filter } = whatsappFilter(strId, phoneJid);
+        identityFilter = filter;
+        identityFields = ['whatsappJid', 'whatsappLid', 'whatsappPhone'];
+        updates = { whatsappJid: phone ? `${phone}@s.whatsapp.net` : strId };
+        if (phone) updates.whatsappPhone = phone;
+        if (strId.endsWith('@lid')) updates.whatsappLid = strId;
+        identity = `wa_${phone || jidDigits(strId)}`;
     }
 
+    for (const other of await db.findMany(USERS_COL, identityFilter)) {
+        if (other.id === target.id) continue;
+        if (other.passwordHash) {
+            // A separate web account: only this chat moves, its own data stays with it
+            await db.updateOne(USERS_COL, { id: other.id }, { $unset: Object.fromEntries(identityFields.map(f => [f, ''])) });
+        } else {
+            await mergeBotAccount(other, target);
+        }
+    }
+    await db.updateOne(USERS_COL, { id: target.id }, { $set: updates });
+    Object.assign(target, updates);
+
     await db.deleteOne(LINK_CODES_COL, { code: cleanCode });
-    console.log(`🔗 [Account Linked] User: ${targetUser.id} successfully linked to ${platform}: ${strId}`);
-    return { success: true, user: targetUser };
+    console.log(`🔗 [Account Linked] ${target.id} linked to ${platform}`);
+    return { success: true, user: target, identity };
 }
 
 module.exports = {

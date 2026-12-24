@@ -1,13 +1,11 @@
-FROM node:20-alpine
+FROM node:22-alpine
 
 WORKDIR /app
+ENV NODE_ENV=production
 
-# Install dependencies
 COPY package*.json ./
-RUN npm install --production
+RUN npm ci --omit=dev
 
-# Copy application files
 COPY . .
 
-# Run the bot
 CMD ["node", "index.js"]

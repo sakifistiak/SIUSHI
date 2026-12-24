@@ -70,11 +70,21 @@ function doPost(e) {
 }
 `;
 
+/** Only Google Apps Script URLs: customers type this in, and the server must not call internal addresses */
+function isValidWebhookUrl(url) {
+    try {
+        const parsed = new URL(url);
+        return parsed.protocol === 'https:' && parsed.hostname === 'script.google.com' && !parsed.port;
+    } catch (_) {
+        return false;
+    }
+}
+
 /**
  * Dispatches a transaction event to Google Sheets via Webhook
  */
 async function syncTransactionToSheet(transaction, user, webhookUrl) {
-    if (!webhookUrl || typeof webhookUrl !== 'string' || !webhookUrl.startsWith('http')) {
+    if (!isValidWebhookUrl(webhookUrl)) {
         return { success: false, reason: 'No valid webhook URL' };
     }
 
@@ -110,7 +120,7 @@ async function syncTransactionToSheet(transaction, user, webhookUrl) {
  * Batch syncs an array of transactions to Google Sheets
  */
 async function syncBatchToSheet(transactions, usersMap, webhookUrl) {
-    if (!webhookUrl || !webhookUrl.startsWith('http')) {
+    if (!isValidWebhookUrl(webhookUrl)) {
         return { success: false, reason: 'No valid webhook URL' };
     }
 
@@ -172,6 +182,7 @@ function generateCSV(transactions, usersMap = {}) {
 
 module.exports = {
     APPS_SCRIPT_TEMPLATE,
+    isValidWebhookUrl,
     syncTransactionToSheet,
     syncBatchToSheet,
     generateCSV

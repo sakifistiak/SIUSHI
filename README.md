@@ -44,8 +44,13 @@ When the time arrives, **both** Telegram and WhatsApp will ping you simultaneous
 
 ---
 
-## Important Deployment Notes
-- **Single-Instance Requirement:** The reminder scheduler (`node-schedule`) runs in memory inside the Node.js process. **Do NOT run more than one instance/replica** of this app at the same time, otherwise reminders and cron reports will fire multiple times.
-- **Database:** Set `MONGODB_URI` in production so MongoDB is the single source of truth for users, sessions, link codes, finance, dues, clients, urgent tasks, vault metadata, and reminders.
-- **Vault Files Storage:** Uploaded files in `vault_files/` are currently stored on the local disk (each record stores `sizeBytes`). On ephemeral hosts like Render, local files are wiped on redeploy — migrating binary storage to Cloudflare R2 / S3 is planned for a future phase.
+## Selling it as a service
+- **Plans:** created and edited in `/admin/plans` (price, duration, limits, features). Limits are enforced in `services/entitlements.js`.
+- **Billing:** `/admin/billing`. `activatePlan()` in `services/billing.js` is the only way a paid plan is switched on.
+- **WhatsApp:** customers use the shared bot number, or link their own second number (`services/waOwn.js`) if their plan has that feature.
+- **Tests:** `npm test` (add `TEST_MONGODB_URI=...` to run against a throwaway MongoDB database; it is wiped first).
 
+## Deployment
+See [docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md). Everything runs on one VPS with `docker compose`.
+- **One instance only:** reminders and WhatsApp logins live in the single bot process. Never run a second copy.
+- **Persistent folders:** `data/`, `baileys_auth_info/`, `wa_sessions/`, `vault_files/` and the `mongo_data` volume.

@@ -1,0 +1,56 @@
+# Everything on one VPS: bot + web panel, MongoDB, and Caddy for HTTPS.
+# Never scale the bot service above one: reminders and WhatsApp logins live in that single process.
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      MONGODB_URI: mongodb://siusho:${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}@mongo:27017/siusho?authSource=admin
+      PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./data:/app/data
+      - ./baileys_auth_info:/app/baileys_auth_info
+      - ./wa_sessions:/app/wa_sessions
+      - ./vault_files:/app/vault_files
+    depends_on:
+      mongo:
+        condition: service_healthy
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    command: ["--wiredTigerCacheSizeGB", "0.5"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: siusho
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [bot]
+    logging: *logging
+
+volumes:
+  mongo_data:
+  caddy_data:
