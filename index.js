@@ -961,7 +961,18 @@ async function main() {
     }
 
     billing.setHooks({ notify: sendUserNotification, onPlanChanged: waOwn.sync });
-    serverApp.listen(PORT, () => console.log(`🌐 Web panel listening on port ${PORT}`));
+    if (!process.env.TELEGRAM_BOT_USERNAME) {
+        // Lets the customer panel show an "open Telegram" button without extra setup
+        try { process.env.TELEGRAM_BOT_USERNAME = (await telegramBot.getMe()).username || ''; } catch (_) { /* button stays hidden */ }
+    }
+    serverApp.addErrorPages();
+    await new Promise((resolve, reject) => {
+        // HOST limits who can open the panel, e.g. 127.0.0.1 for this computer only
+        const onListen = err => err ? reject(err) : resolve();
+        if (process.env.HOST) serverApp.listen(PORT, process.env.HOST, onListen);
+        else serverApp.listen(PORT, onListen);
+    });
+    console.log(`🌐 Web panel listening on port ${PORT}`);
     await telegramBot.startPolling();
     console.log('🤖 Telegram bot is listening');
 

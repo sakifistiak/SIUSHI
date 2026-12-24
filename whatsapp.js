@@ -366,6 +366,19 @@ async function restoreMainSession() {
     }
 }
 
+/**
+ * WA_ONLY_NUMBERS limits who the shared number answers: "self" (Message yourself) and/or phone
+ * numbers, separated by commas. For testing on a number that other people also write to.
+ */
+function mainNumberFilter(value = process.env.WA_ONLY_NUMBERS) {
+    if (!value) return undefined;
+    const allowed = value.split(',').map(v => {
+        const number = v.replace(/[^0-9]/g, '');
+        return v.trim() === 'self' ? 'self' : number.replace(/^01(?=\d{9}$)/, '8801'); // 01XXXXXXXXX works too
+    }).filter(Boolean);
+    return ({ selfChat, phoneJid }) => selfChat ? allowed.includes('self') : Boolean(phoneJid) && allowed.includes(digits(phoneJid));
+}
+
 async function startMainWhatsApp({ onMessage }) {
     await restoreMainSession();
     mainClient = new WaClient({
@@ -373,6 +386,7 @@ async function startMainWhatsApp({ onMessage }) {
         authDir: MAIN_AUTH_DIR,
         selfNumber: (process.env.BOT_PHONE_NUMBER || '').replace(/[^0-9]/g, ''),
         keepAwaitingScan: true,
+        accept: mainNumberFilter(),
         onMessage,
         onOpen: persistMainSession,
         onCredsSaved: persistMainSession,
@@ -409,6 +423,7 @@ function getWhatsAppStatus() {
 module.exports = {
     WaClient,
     startMainWhatsApp,
+    mainNumberFilter,
     getMainClient,
     getMainNumber,
     requestNewPairingCode,

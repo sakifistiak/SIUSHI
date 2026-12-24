@@ -9,6 +9,7 @@ data
 !package.json
 !package-lock.json
 .env
+.env.local
 npm-debug.log*
 whatsapp-qr.png
 bot_dp.jpg
@@ -18,3 +19,4 @@ docs
 tests
 .demo-data
 scripts/demo.js
+scripts/local.js

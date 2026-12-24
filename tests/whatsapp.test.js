@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const os = require('os');
 process.env.DATA_DIR = process.env.DATA_DIR || os.tmpdir();
 process.env.MONGODB_URI = '';
-const { WaClient } = require('../whatsapp');
+const { WaClient, mainNumberFilter } = require('../whatsapp');
 
 function setup(accept) {
     const got = [];
@@ -48,4 +48,16 @@ test('rejected senders are dropped', async () => {
     const { client, got } = setup(async () => false);
     await client.handleMessage(msg({ remoteJid: '1@s.whatsapp.net' }), 'notify');
     assert.equal(got.length, 0);
+});
+
+test('WA_ONLY_NUMBERS keeps the shared number silent for everybody else', async () => {
+    assert.equal(mainNumberFilter(''), undefined);
+    const { client, got } = setup(mainNumberFilter('self, +8803, 01700-000000'));
+    await client.handleMessage(msg({ remoteJid: '1@s.whatsapp.net' }), 'notify');
+    await client.handleMessage(msg({ remoteJid: '777@lid' }), 'notify'); // hidden number: cannot be checked
+    assert.equal(got.length, 0);
+    await client.handleMessage(msg({ remoteJid: '999@lid', fromMe: true }), 'notify');
+    await client.handleMessage(msg({ remoteJid: '555@lid', remoteJidAlt: '8803@s.whatsapp.net' }), 'notify');
+    await client.handleMessage(msg({ remoteJid: '8801700000000@s.whatsapp.net' }), 'notify');
+    assert.equal(got.length, 3);
 });

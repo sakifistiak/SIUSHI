@@ -53,6 +53,9 @@ When the time arrives, **both** Telegram and WhatsApp will ping you simultaneous
 ## Demo
 `npm run demo`, then open http://localhost:4000/demo. It runs the real bot and panel with sample customers and a chat simulator, on this computer only. Data lives in `.demo-data/` and is reset at every start.
 
+## Run for real on your own computer
+`npm run local`, then open http://localhost:3000 (admin: `/admin`). Uses the real Telegram bot, real WhatsApp and `data/`. The admin login is created in `.env.local`. On WhatsApp the bot answers only your own "Message yourself" chat until you add test phones to `WA_ONLY_NUMBERS` there. Do not run it while the same bot runs on a server.
+
 ## Deployment
 See [docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md). Everything runs on one VPS with `docker compose`.
 - **One instance only:** reminders and WhatsApp logins live in the single bot process. Never run a second copy.

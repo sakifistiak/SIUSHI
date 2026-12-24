@@ -138,7 +138,7 @@ async function seed() {
     await usage.incrementAI(ids.free, 46); // close to the free limit of 50
     await usage.incrementAI(ids.pro, 312);
     await urgent.addUrgentTask(ids.business, { title: 'ট্যাক্স ফাইল জমা', firstAlertISO: new Date(Date.now() + DAY).toISOString(), repeatIntervalMins: 15 });
-    await users.updateSettings({ paymentInstructions: 'ডেমো: এখানে আপনার bKash / Nagad নম্বর আর নিয়ম লিখবেন (অ্যাডমিন > প্ল্যান সেটিং)।' });
+    await users.updateSettings({ paymentInstructions: 'ডেমো: এখানে আপনার bKash / Nagad নম্বর আর নিয়ম লিখবেন (অ্যাডমিন > প্ল্যান ও দাম)।' });
     await billing.activatePlan(ids.pro, 'pro', { amount: 299, reference: 'DEMO-TRX-1' });
     await billing.activatePlan(ids.business, 'business', { amount: 799, reference: 'DEMO-TRX-2' });
 

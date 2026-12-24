@@ -299,16 +299,27 @@ test('web pages: roles, CSRF, plan editing and manual activation', async () => {
     const uc = await login('/login', { login: '01777777777', password: 'password-1' });
     const ac = await login('/admin/login', { username: 'admin', password: 'admin-pass-123' });
 
-    for (const p of ['/dashboard', '/dashboard/billing', '/dashboard/whatsapp', '/dashboard/vault']) {
+    for (const p of ['/dashboard', '/dashboard/transactions', '/dashboard/billing', '/dashboard/whatsapp', '/dashboard/vault', '/dashboard/settings']) {
         const res = await go(p, uc); const html = await res.text();
         assert.equal(res.status, 200, p); assert.doesNotMatch(html, /undefined|\[object|NaN/, p);
         assert.equal((await go(p)).status, 302, p);
     }
-    for (const p of ['/admin', '/admin/billing', '/admin/plans']) {
+    for (const p of ['/admin', '/admin/billing', '/admin/payments', '/admin/plans', '/admin/whatsapp', '/admin/settings']) {
         const res = await go(p, ac); const html = await res.text();
         assert.equal(res.status, 200, p); assert.doesNotMatch(html, /undefined|\[object|NaN/, p);
         assert.equal((await go(p, uc)).status, 302, `${p} is admin only`);
     }
+    const urgentTasks = require('../services/urgent');
+    const alarm = await urgentTasks.addUrgentTask(user.id, { title: 'ভাইভা <b>', firstAlertISO: new Date(Date.now() + 3600e3).toISOString(), repeatIntervalMins: 15 });
+    const foreign = await urgentTasks.addUrgentTask('usr_other', { title: 'x', firstAlertISO: new Date(Date.now() + 3600e3).toISOString() });
+    const dash = await (await go('/dashboard', uc)).text();
+    assert.match(dash, /ভাইভা &lt;b&gt;/);
+    const token = dash.match(/name="_csrf" value="([^"]+)"/)[1];
+    for (const id of [alarm.id, foreign.id]) await go('/dashboard/cancel-reminder', uc, { _csrf: token, reminderId: id });
+    assert.equal((await urgentTasks.getActiveTasks(user.id)).length, 0);
+    assert.equal((await urgentTasks.getActiveTasks('usr_other')).length, 1, 'cannot cancel another account\'s alarm');
+    assert.equal('sessionBase64' in await (await go('/admin/status-json', ac)).json(), false);
+
     const _csrf = (await (await go('/admin/plans', ac)).text()).match(/name="_csrf" value="([^"]+)"/)[1];
     assert.equal((await go('/admin/billing/activate', ac, { userId: user.id, plan: 'pro' })).status, 403);
     await go('/admin/plans/save', ac, { _csrf, key: 'pro', name: 'Pro', price: 350, durationDays: 30, active: 'on', limit_aiMessagesPerMonth: 5, limit_activeReminders: 5, limit_vaultMB: 5, feature_telegram: 'on' });
