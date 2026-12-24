@@ -16,3 +16,5 @@ wa_sessions
 backups
 docs
 tests
+.demo-data
+scripts/demo.js

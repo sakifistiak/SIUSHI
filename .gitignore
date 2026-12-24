@@ -10,3 +10,4 @@ data.json
 data/*.json
 wa_sessions/
 backups/
+.demo-data/

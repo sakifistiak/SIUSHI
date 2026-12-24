@@ -4,7 +4,7 @@ const path = require('path');
 const db = require('./db');
 
 const COLLECTION = 'vault';
-const VAULT_DIR = path.join(__dirname, '..', 'vault_files');
+const VAULT_DIR = process.env.VAULT_DIR || path.join(__dirname, '..', 'vault_files');
 
 // Files live on the VPS disk (a Docker volume), so they survive restarts and redeploys.
 

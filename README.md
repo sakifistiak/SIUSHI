@@ -50,6 +50,9 @@ When the time arrives, **both** Telegram and WhatsApp will ping you simultaneous
 - **WhatsApp:** customers use the shared bot number, or link their own second number (`services/waOwn.js`) if their plan has that feature.
 - **Tests:** `npm test` (add `TEST_MONGODB_URI=...` to run against a throwaway MongoDB database; it is wiped first).
 
+## Demo
+`npm run demo`, then open http://localhost:4000/demo. It runs the real bot and panel with sample customers and a chat simulator, on this computer only. Data lives in `.demo-data/` and is reset at every start.
+
 ## Deployment
 See [docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md). Everything runs on one VPS with `docker compose`.
 - **One instance only:** reminders and WhatsApp logins live in the single bot process. Never run a second copy.

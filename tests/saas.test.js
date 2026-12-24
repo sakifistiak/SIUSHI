@@ -320,3 +320,16 @@ test('web pages: roles, CSRF, plan editing and manual activation', async () => {
     assert.match(decodeURIComponent((await go('/dashboard/export.csv', uc)).headers.get('location')), /CSV/);
     assert.match(await (await go('/dashboard/billing', uc)).text(), /350/);
 });
+
+test('landing page shows live plans from the admin panel, safely escaped', async () => {
+    const page = async url => (await fetch(`http://127.0.0.1:${server.address().port}${url}`)).text();
+    await plans.savePlan('gold', { name: '<b>Gold</b>', price: 1234, durationDays: 30, active: true, limits: {}, features: {} });
+    let html = await page('/');
+    assert.match(html, /১,২৩৪/);
+    assert.match(html, /&lt;b&gt;Gold/);
+    assert.doesNotMatch(html, /undefined|\[object|NaN|<b>Gold/);
+    await plans.savePlan('gold', { name: 'Gold', price: 1234, active: false });
+    assert.doesNotMatch(await page('/'), /Gold/, 'plans not for sale stay hidden');
+    assert.match(await page('/?tab=login&error=%3Cscript%3Ex'), /&lt;script&gt;x/);
+    assert.match(await page('/?tab=register'), /action="\/register"/);
+});
